@@ -12,3 +12,5 @@ add the ability to link file extensions to apps that can open it
 
 Create a branch for:
 ability to have color themes, one of the themes should be the omarchy selected theme
+
+Add a right click properties dialog showing info about the file or folder

@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::fsops;
@@ -127,6 +128,25 @@ pub fn launch_spec(spec: &str, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A file BeeNote can edit. A known MIME type decides (`text/*`, `+xml`,
+/// `+json`, and the usual source types). With no type, the first 8 KiB
+/// must contain no NUL byte. An empty file counts as text.
+pub fn is_text_file(path: &Path) -> bool {
+    text_file_in(path, &data_dirs())
+}
+
+/// The MIME type the FreeDesktop glob database gives this file's extension.
+pub fn mime_type(path: &Path) -> Option<String> {
+    let ext = normalize_extension(&file_extension(path)?).ok()?;
+    let mut globs = Vec::new();
+    for dir in data_dirs() {
+        if let Ok(text) = fs::read_to_string(dir.join("mime/globs2")) {
+            globs.push(text);
+        }
+    }
+    best_mime(&globs, &ext)
+}
+
 /// Apps from the FreeDesktop mime database that claim this extension.
 /// The user's default, then added associations, then the cache. Removed
 /// associations are left out. Hidden desktop entries are left out.
@@ -216,6 +236,33 @@ fn best_mime(files: &[String], ext: &str) -> Option<String> {
 
 fn mime_in_globs(globs2: &str, ext: &str) -> Option<(u32, String)> {
     let mut best: Option<(u32, String)> = None;
+    for_glob(globs2, ext, |weight, mime| {
+        if best.as_ref().is_none_or(|(have, _)| weight > *have) {
+            best = Some((weight, mime.to_string()));
+        }
+    });
+    best
+}
+
+/// `Some` when any glob names this extension. Text wins a weight tie, so
+/// `*.ts` stays text beside the MPEG transport stream type.
+fn extension_is_text(files: &[String], ext: &str) -> Option<bool> {
+    let mut best: Option<u32> = None;
+    let mut text = false;
+    for file in files {
+        for_glob(file, ext, |weight, mime| match best {
+            Some(have) if weight < have => {}
+            Some(have) if weight == have => text = text || mime_is_text(mime),
+            _ => {
+                best = Some(weight);
+                text = mime_is_text(mime);
+            }
+        });
+    }
+    best.map(|_| text)
+}
+
+fn for_glob(globs2: &str, ext: &str, mut visit: impl FnMut(u32, &str)) {
     for line in globs2.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -240,11 +287,68 @@ fn mime_in_globs(globs2: &str, ext: &str) -> Option<(u32, String)> {
         {
             continue;
         }
-        if best.as_ref().is_none_or(|(have, _)| weight > *have) {
-            best = Some((weight, mime.to_string()));
+        visit(weight, mime);
+    }
+}
+
+fn mime_is_text(mime: &str) -> bool {
+    let mime = mime.split(';').next().unwrap_or(mime).trim();
+    mime.starts_with("text/")
+        || mime.ends_with("+xml")
+        || mime.ends_with("+json")
+        || mime.ends_with("+yaml")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+                | "application/typescript"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/toml"
+                | "application/x-toml"
+                | "application/sql"
+                | "application/x-sql"
+                | "application/x-sh"
+                | "application/x-shellscript"
+                | "application/x-httpd-php"
+                | "application/x-perl"
+                | "application/x-ruby"
+                | "inode/x-empty"
+        )
+}
+
+fn text_file_in(path: &Path, data_dirs: &[PathBuf]) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if let Some(ext) = file_extension(path) {
+        let mut globs = Vec::new();
+        for dir in data_dirs {
+            if let Ok(text) = fs::read_to_string(dir.join("mime/globs2")) {
+                globs.push(text);
+            }
+        }
+        if let Some(text) = extension_is_text(&globs, &ext) {
+            return text;
         }
     }
-    best
+    sample_is_text(path)
+}
+
+fn sample_is_text(path: &Path) -> bool {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut buf = [0u8; 8192];
+    match file.read(&mut buf) {
+        Ok(0) => true,
+        Ok(n) => !buf[..n].contains(&0),
+        Err(_) => false,
+    }
 }
 
 fn desktop_ids_for_mime(cache: &str, mime: &str) -> Vec<String> {
@@ -678,5 +782,57 @@ text/plain=extra.desktop
         let found = apps_in_roots("png", &[data], &[mimeapps]);
         let names: Vec<_> = found.iter().map(|app| app.name.as_str()).collect();
         assert_eq!(names, ["Writer", "imv"]);
+    }
+
+    #[test]
+    fn text_follows_the_mime_and_otherwise_a_sample() {
+        assert!(mime_is_text("text/plain"));
+        assert!(mime_is_text("text/rust"));
+        assert!(mime_is_text("application/json"));
+        assert!(mime_is_text("application/toml"));
+        assert!(mime_is_text("application/yaml"));
+        assert!(mime_is_text("application/typescript"));
+        assert!(mime_is_text("image/svg+xml"));
+        assert!(!mime_is_text("image/png"));
+        assert!(!mime_is_text("application/pdf"));
+        assert!(!mime_is_text("video/mp2t"));
+
+        let globs = "\
+50:text/plain:*.txt
+50:application/json:*.json
+50:text/vnd.trolltech.linguist:*.ts
+50:video/mp2t:*.ts
+50:image/png:*.png
+10:application/x-genesis-rom:*.md
+50:text/markdown:*.md
+";
+        assert_eq!(extension_is_text(&[globs.into()], "txt"), Some(true));
+        assert_eq!(extension_is_text(&[globs.into()], "json"), Some(true));
+        assert_eq!(extension_is_text(&[globs.into()], "ts"), Some(true));
+        assert_eq!(extension_is_text(&[globs.into()], "png"), Some(false));
+        assert_eq!(extension_is_text(&[globs.into()], "md"), Some(true));
+        assert_eq!(extension_is_text(&[globs.into()], "rhai"), None);
+
+        let dir = scratch();
+        let data = dir.path().join("share");
+        fs::create_dir_all(data.join("mime")).unwrap();
+        fs::write(data.join("mime/globs2"), globs).unwrap();
+        let notes = dir.path().join("notes.txt");
+        let photo = dir.path().join("pic.png");
+        let make = dir.path().join("Makefile");
+        let blob = dir.path().join("app");
+        let empty = dir.path().join("scratch");
+        fs::write(&notes, b"hello").unwrap();
+        fs::write(&photo, b"not really a png").unwrap();
+        fs::write(&make, b"all:\n\ttrue\n").unwrap();
+        fs::write(&blob, b"\x7fELF\0").unwrap();
+        fs::write(&empty, b"").unwrap();
+        let roots = [data];
+        assert!(text_file_in(&notes, &roots));
+        assert!(!text_file_in(&photo, &roots));
+        assert!(text_file_in(&make, &roots));
+        assert!(!text_file_in(&blob, &roots));
+        assert!(text_file_in(&empty, &roots));
+        assert!(!text_file_in(dir.path(), &roots));
     }
 }

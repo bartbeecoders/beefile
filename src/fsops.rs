@@ -735,6 +735,45 @@ pub fn open_here(app: HereApp, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `setsid uwsm-app -- <beenote> <file>`. The installed copy is
+/// `~/.local/bin/beenote`. The bare name is used when that path is missing,
+/// so a session `PATH` can still find it.
+pub fn beenote_command(file: &Path) -> (&'static str, Vec<String>) {
+    let installed = home_dir().join(".local/bin/beenote");
+    let bin = if installed.is_file() {
+        installed.display().to_string()
+    } else {
+        "beenote".to_string()
+    };
+    (
+        "setsid",
+        vec![
+            "uwsm-app".into(),
+            "--".into(),
+            bin,
+            file.display().to_string(),
+        ],
+    )
+}
+
+pub fn open_beenote(file: &Path) -> Result<(), String> {
+    if !file.is_file() {
+        return Err("Not a file".into());
+    }
+    let (program, args) = beenote_command(file);
+    let mut child = std::process::Command::new(program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| format!("Opening {} with BeeNote: {err}", file.display()))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
@@ -969,6 +1008,25 @@ mod tests {
         let err = open_here(HereApp::Foot, missing).unwrap_err();
         assert!(err.contains("folder"), "{err}");
         assert!(open_here(HereApp::Cursor, missing).is_err());
+    }
+
+    #[test]
+    fn beenote_command_names_the_file() {
+        let file = Path::new("/tmp/notes.txt");
+        let (program, args) = beenote_command(file);
+        assert_eq!(program, "setsid");
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        assert_eq!(args.len(), 4);
+        assert_eq!(&args[..2], ["uwsm-app", "--"]);
+        assert!(
+            args[2] == "beenote" || args[2].ends_with("/.local/bin/beenote"),
+            "{}",
+            args[2]
+        );
+        assert_eq!(args[3], "/tmp/notes.txt");
+        let missing = Path::new("/tmp/beefile-missing-note");
+        let err = open_beenote(missing).unwrap_err();
+        assert!(err.contains("file"), "{err}");
     }
 
     #[test]

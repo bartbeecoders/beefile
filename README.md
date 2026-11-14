@@ -45,7 +45,8 @@ The Wayland app id is `BeeFile`, so a Hyprland rule can match it by that name.
 | `y` `x` `p` | Copy, cut, paste |
 | Drag | Move onto a folder, a place, or the path bar. Hold Ctrl to copy (shows +). Ctrl-drop onto a name that is already taken, in the same folder or another tab's folder, makes `name (copy)`, then `name (copy 2)`. Drag past the window edge to drop into another app, such as Cursor or a terminal. A drop from another app copies |
 | Right-click a folder | Add or remove a favorite, or open foot or Cursor there |
-| Right-click a file | Link its extension to an app that can open it. Enter uses that link |
+| Right-click a file | Open a text file in BeeNote, or link its extension to an app. Enter uses that link |
+| `i` or Alt-Enter | Properties: kind, size (a folder is counted in the background), permissions, owner, times. Also in the right-click menu |
 | `d` or Delete | Trash |
 | Shift-D or Shift-Delete | Delete permanently, after confirm |
 | `r` or F2 | Rename |

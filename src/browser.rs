@@ -16,6 +16,7 @@ use crate::format::{self, Crumb};
 use crate::fsops::{self, Place};
 use crate::model::{self, Kind, Listing, SortKey};
 use crate::openers;
+use crate::props;
 use crate::theme::{self, Palette};
 
 actions!(
@@ -60,6 +61,7 @@ actions!(
         CloseTab,
         NextTab,
         PrevTab,
+        ShowProperties,
     ]
 );
 
@@ -86,7 +88,8 @@ const HELP: &[(&str, &str)] = &[
     ("Drag", "Move onto a folder. Ctrl copies"),
     ("Drag over a tab", "Switch to it, then drop"),
     ("Right-click a folder", "Favorite, or open foot or Cursor"),
-    ("Right-click a file", "Link its extension to an app"),
+    ("Right-click a file", "BeeNote for text, or link an app"),
+    ("i  Alt-Enter", "Properties"),
     ("Y  Ctrl-C", "Copy path"),
     ("d  Delete", "Move to trash"),
     ("Shift-D  Shift-Delete", "Delete permanently"),
@@ -167,6 +170,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-pagedown", NextTab, Some("BeeFile")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("BeeFile")),
         KeyBinding::new("ctrl-pageup", PrevTab, Some("BeeFile")),
+        KeyBinding::new("i", ShowProperties, Some("BeeFile")),
+        KeyBinding::new("alt-enter", ShowProperties, Some("BeeFile")),
+        KeyBinding::new("escape", Cancel, Some("Properties")),
+        KeyBinding::new("enter", Cancel, Some("Properties")),
+        KeyBinding::new("i", Cancel, Some("Properties")),
+        KeyBinding::new("q", Cancel, Some("Properties")),
     ]);
 }
 
@@ -301,9 +310,17 @@ impl Tab {
     }
 }
 
-/// Grab point for a drag of the sidebar scrollbar.
+/// Which scrollbar a drag belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollBarId {
+    Sidebar,
+    List,
+}
+
+/// Grab point for a drag of a scrollbar.
 #[derive(Clone, Copy)]
-struct SidebarScrollDrag {
+struct ScrollDrag {
+    which: ScrollBarId,
     grab_y: Pixels,
     /// `ScrollHandle` offset at the grab. Further down is more negative.
     start_offset: Pixels,
@@ -314,7 +331,7 @@ pub struct Browser {
     prompt_focus: FocusHandle,
     scroll: UniformListScrollHandle,
     sidebar_scroll: ScrollHandle,
-    sidebar_scroll_drag: Option<SidebarScrollDrag>,
+    scroll_drag: Option<ScrollDrag>,
     cwd: PathBuf,
     home: PathBuf,
     listing: Listing,
@@ -334,6 +351,9 @@ pub struct Browser {
     theme_watch_tx: async_channel::Sender<()>,
     theme_watcher: Option<notify::RecommendedWatcher>,
     menu: Option<ContextMenu>,
+    /// The Properties dialog. It holds focus while open.
+    properties: Option<PropsDialog>,
+    props_focus: FocusHandle,
     marks: BTreeSet<PathBuf>,
     clipboard: Option<Clip>,
     prompt: Option<PromptState>,
@@ -374,6 +394,7 @@ impl Browser {
         let resolved = theme::resolve(theme_id);
         let focus = cx.focus_handle();
         let prompt_focus = cx.focus_handle();
+        let props_focus = cx.focus_handle();
         focus.focus(window);
         let listing = Listing::new(&cwd);
         let slot = Tab::new(cwd.clone(), &listing);
@@ -382,7 +403,7 @@ impl Browser {
             prompt_focus,
             scroll: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
-            sidebar_scroll_drag: None,
+            scroll_drag: None,
             home: fsops::home_dir(),
             cwd,
             listing,
@@ -400,6 +421,8 @@ impl Browser {
             theme_watch_tx: theme_tx,
             theme_watcher: None,
             menu: None,
+            properties: None,
+            props_focus,
             marks: BTreeSet::new(),
             clipboard: None,
             prompt: None,
@@ -1525,6 +1548,10 @@ impl Browser {
             cx.notify();
             return;
         }
+        if self.properties.is_some() {
+            self.close_properties(window, cx);
+            return;
+        }
         if self.prompt.is_some() {
             self.close_prompt(true, window);
             cx.notify();
@@ -1585,9 +1612,10 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.prompt.is_some() || self.help {
+        if self.prompt.is_some() || self.help || self.properties.is_some() {
             return;
         }
+        let listed = path.clone();
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         let is_file = path.is_file();
         let is_dir = path.is_dir();
@@ -1615,11 +1643,14 @@ impl Browser {
             }
         }
         apps.truncate(12);
+        let text = is_file && openers::is_text_file(&path);
         self.menu = Some(ContextMenu {
             path,
+            listed,
             position,
             ext,
             apps,
+            text,
         });
         self.focus.focus(window);
         cx.notify();
@@ -1729,6 +1760,76 @@ impl Browser {
             }
         }
         self.menu = None;
+        cx.notify();
+    }
+
+    fn open_with_beenote(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match fsops::open_beenote(path) {
+            Ok(()) => {
+                self.error = None;
+                self.note = Some("Opened with BeeNote".into());
+            }
+            Err(err) => {
+                self.error = Some(err);
+                self.note = None;
+            }
+        }
+        self.menu = None;
+        cx.notify();
+    }
+
+    fn show_properties(&mut self, _: &ShowProperties, window: &mut Window, cx: &mut Context<Self>) {
+        if self.typing() {
+            return;
+        }
+        let Some(info) = self.listing.cursor_info() else {
+            return;
+        };
+        let path = info.path.to_path_buf();
+        self.open_properties(path, window, cx);
+    }
+
+    fn open_properties(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let props = match props::inspect(&path, &self.home) {
+            Ok(props) => props,
+            Err(err) => {
+                self.error = Some(err);
+                self.note = None;
+                cx.notify();
+                return;
+            }
+        };
+        let walk = props.is_dir.then(|| props.path.clone());
+        self.properties = Some(PropsDialog { props, usage: None });
+        self.props_focus.focus(window);
+        cx.notify();
+        let Some(dir) = walk else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let target = dir.clone();
+            let usage = executor
+                .spawn(async move { props::folder_usage(&target) })
+                .await;
+            this.update(cx, |this, cx| {
+                // The dialog may have closed, or moved on to another path.
+                if let Some(dialog) = this.properties.as_mut() {
+                    if dialog.props.path == dir {
+                        dialog.usage = Some(usage);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn close_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.properties = None;
+        self.focus.focus(window);
         cx.notify();
     }
 
@@ -1967,7 +2068,8 @@ impl Render for Browser {
             .on_action(cx.listener(Self::open_in_tab))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))
-            .on_action(cx.listener(Self::prev_tab));
+            .on_action(cx.listener(Self::prev_tab))
+            .on_action(cx.listener(Self::show_properties));
         if self.tabs.len() > 1 {
             root = root.child(self.render_tabs(cx));
         }
@@ -1986,6 +2088,9 @@ impl Render for Browser {
             .child(self.render_status());
         if let Some(menu) = menu {
             root = root.child(self.menu_layer(menu, cx));
+        }
+        if self.properties.is_some() {
+            root = root.child(self.properties_layer(cx));
         }
         root
     }
@@ -2226,26 +2331,32 @@ impl Browser {
             .border_r_1()
             .border_color(rgb(c.line))
             .child(list)
-            .child(self.sidebar_scrollbar(cx))
+            .child(self.scrollbar(self.sidebar_scroll.clone(), ScrollBarId::Sidebar, cx))
     }
 
-    fn sidebar_scrollbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let scroll = self.sidebar_scroll.clone();
+    /// A thin bar along the right edge of its parent, painted only when the
+    /// content overflows. Drag the thumb, or click the track to jump.
+    fn scrollbar(
+        &self,
+        scroll: ScrollHandle,
+        which: ScrollBarId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let entity = cx.entity();
-        let dragging = self.sidebar_scroll_drag.is_some();
+        let dragging = self.scroll_drag.is_some_and(|drag| drag.which == which);
         let thumb_color = self.palette.muted;
         let hot_color = self.palette.text;
         canvas(
             {
                 let scroll = scroll.clone();
                 move |bounds, window, _cx| {
-                    sidebar_bar(&scroll, bounds).map(|_| {
+                    scroll_bar(&scroll, bounds).map(|_| {
                         window.insert_hitbox(bounds, HitboxBehavior::BlockMouseExceptScroll)
                     })
                 }
             },
             move |bounds, hitbox, window, _cx| {
-                let Some(bar) = sidebar_bar(&scroll, bounds) else {
+                let Some(bar) = scroll_bar(&scroll, bounds) else {
                     return;
                 };
                 let hovered = hitbox
@@ -2260,7 +2371,7 @@ impl Browser {
                     thumb_color
                 };
                 window.paint_quad(fill(bar.thumb_bounds, rgb(color)).corner_radii(px(2.)));
-                paint_sidebar_scroll(bounds, scroll.clone(), entity.clone(), window);
+                paint_scroll(bounds, scroll.clone(), entity.clone(), which, window);
             },
         )
         .absolute()
@@ -2425,174 +2536,186 @@ impl Browser {
         let cwd = self.cwd.clone();
         let cwd_menu = cwd.clone();
         let list_drop = self.palette.drop;
-        div().flex_1().min_h(px(0.)).child(
-            attach_drop(
-                uniform_list(
-                    "rows",
-                    count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                        let mut items = Vec::new();
-                        for ix in range {
-                            let Some(info) = this.listing.info(ix) else {
-                                continue;
-                            };
-                            let name = info.name.to_string();
-                            let kind = info.kind;
-                            let is_parent = info.is_parent;
-                            let size = info.size;
-                            let modified = info.modified;
-                            let path = info.path.to_path_buf();
-                            let marked = this.marks.contains(&path);
-                            let selected = ix == this.listing.cursor;
-                            let c = this.palette;
-                            let name_color = if is_parent {
-                                c.dim
-                            } else {
-                                match kind {
-                                    Kind::Dir => c.accent,
-                                    Kind::Symlink => c.link,
-                                    Kind::File => c.text,
-                                    Kind::Other => c.muted,
-                                }
-                            };
-                            let size_text = if is_parent || size.is_none() {
-                                "-".into()
-                            } else {
-                                format::format_size(size.unwrap_or(0))
-                            };
-                            let time_text = modified
-                                .map(format::format_mtime)
-                                .unwrap_or_else(|| "-".into());
-                            let drop_here = is_parent
-                                || kind == Kind::Dir
-                                || (kind == Kind::Symlink && path.is_dir());
-                            let menu_path = path.clone();
-                            let tab_path = path.clone();
-                            let mut row = div()
-                                .id(("row", ix))
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .h(px(ROW_H))
-                                .px(px(8.))
-                                .gap(px(8.))
-                                .bg(rgb(if selected { c.select } else { c.bg }))
-                                .cursor_pointer()
-                                .hover(|style| {
-                                    if selected {
-                                        style
-                                    } else {
-                                        style.bg(rgb(c.elevated))
-                                    }
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                        this.on_row_click(ix, event, window, cx);
-                                    }),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Middle,
-                                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                                        if drop_here {
-                                            this.open_tab(tab_path.clone(), false, window, cx);
-                                        }
-                                    }),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.listing.move_to(ix);
-                                        this.focus.focus(window);
-                                        this.open_menu(
-                                            menu_path.clone(),
-                                            event.position,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                );
-                            if !is_parent && this.prompt.is_none() {
-                                let dragged = FileDrag {
-                                    paths: this.drag_paths_for(&path),
+        let list_scroll = self.scroll.0.borrow().base_handle.clone();
+        let scrollbar = self.scrollbar(list_scroll, ScrollBarId::List, cx);
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .child(
+                attach_drop(
+                    uniform_list(
+                        "rows",
+                        count,
+                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                            let mut items = Vec::new();
+                            for ix in range {
+                                let Some(info) = this.listing.info(ix) else {
+                                    continue;
                                 };
-                                let ghost = c;
-                                row = row.on_drag(dragged, move |drag, _offset, _window, cx| {
-                                    let label = drag_label(&drag.paths);
-                                    cx.new(move |_| DragGhost {
-                                        label,
-                                        colors: ghost,
+                                let name = info.name.to_string();
+                                let kind = info.kind;
+                                let is_parent = info.is_parent;
+                                let size = info.size;
+                                let modified = info.modified;
+                                let path = info.path.to_path_buf();
+                                let marked = this.marks.contains(&path);
+                                let selected = ix == this.listing.cursor;
+                                let c = this.palette;
+                                let name_color = if is_parent {
+                                    c.dim
+                                } else {
+                                    match kind {
+                                        Kind::Dir => c.accent,
+                                        Kind::Symlink => c.link,
+                                        Kind::File => c.text,
+                                        Kind::Other => c.muted,
+                                    }
+                                };
+                                let size_text = if is_parent || size.is_none() {
+                                    "-".into()
+                                } else {
+                                    format::format_size(size.unwrap_or(0))
+                                };
+                                let time_text = modified
+                                    .map(format::format_mtime)
+                                    .unwrap_or_else(|| "-".into());
+                                let drop_here = is_parent
+                                    || kind == Kind::Dir
+                                    || (kind == Kind::Symlink && path.is_dir());
+                                let menu_path = path.clone();
+                                let tab_path = path.clone();
+                                let mut row = div()
+                                    .id(("row", ix))
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .h(px(ROW_H))
+                                    .px(px(8.))
+                                    .gap(px(8.))
+                                    .bg(rgb(if selected { c.select } else { c.bg }))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        if selected {
+                                            style
+                                        } else {
+                                            style.bg(rgb(c.elevated))
+                                        }
                                     })
-                                });
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(
+                                            move |this, event: &MouseDownEvent, window, cx| {
+                                                this.on_row_click(ix, event, window, cx);
+                                            },
+                                        ),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                            if drop_here {
+                                                this.open_tab(tab_path.clone(), false, window, cx);
+                                            }
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(
+                                            move |this, event: &MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.listing.move_to(ix);
+                                                this.focus.focus(window);
+                                                this.open_menu(
+                                                    menu_path.clone(),
+                                                    event.position,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    );
+                                if !is_parent && this.prompt.is_none() {
+                                    let dragged = FileDrag {
+                                        paths: this.drag_paths_for(&path),
+                                    };
+                                    let ghost = c;
+                                    row =
+                                        row.on_drag(dragged, move |drag, _offset, _window, cx| {
+                                            let label = drag_label(&drag.paths);
+                                            cx.new(move |_| DragGhost {
+                                                label,
+                                                colors: ghost,
+                                            })
+                                        });
+                                }
+                                row = if drop_here {
+                                    attach_drop(row, path.clone(), true, c.drop, cx)
+                                } else {
+                                    attach_drop(row, this.cwd.clone(), false, c.drop, cx)
+                                };
+                                items.push(
+                                    row.child(
+                                        div()
+                                            .w(px(18.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_center()
+                                            .child(dot(c.accent, marked)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(14.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_center()
+                                            .child(kind_dot(kind, is_parent, c)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_color(rgb(name_color))
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(84.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .text_color(rgb(c.muted))
+                                            .child(size_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(148.))
+                                            .flex_shrink_0()
+                                            .text_color(rgb(c.muted))
+                                            .child(time_text),
+                                    ),
+                                );
                             }
-                            row = if drop_here {
-                                attach_drop(row, path.clone(), true, c.drop, cx)
-                            } else {
-                                attach_drop(row, this.cwd.clone(), false, c.drop, cx)
-                            };
-                            items.push(
-                                row.child(
-                                    div()
-                                        .w(px(18.))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .justify_center()
-                                        .child(dot(c.accent, marked)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(14.))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .justify_center()
-                                        .child(kind_dot(kind, is_parent, c)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_color(rgb(name_color))
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(84.))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .justify_end()
-                                        .text_color(rgb(c.muted))
-                                        .child(size_text),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(148.))
-                                        .flex_shrink_0()
-                                        .text_color(rgb(c.muted))
-                                        .child(time_text),
-                                ),
-                            );
-                        }
-                        items
-                    }),
+                            items
+                        }),
+                    )
+                    .track_scroll(self.scroll.clone())
+                    .size_full(),
+                    cwd,
+                    false,
+                    list_drop,
+                    cx,
                 )
-                .track_scroll(self.scroll.clone())
-                .size_full(),
-                cwd,
-                false,
-                list_drop,
-                cx,
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.open_menu(cwd_menu.clone(), event.position, window, cx);
+                    }),
+                ),
             )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.open_menu(cwd_menu.clone(), event.position, window, cx);
-                }),
-            ),
-        )
+            .child(scrollbar)
     }
 
     fn render_help(&self) -> gpui::Div {
@@ -2905,10 +3028,144 @@ impl Browser {
             cx,
             move |this, _window, cx| this.flip_hidden(cx),
         ));
+        if is_dir || is_file {
+            let props_path = menu.listed.clone();
+            panel = panel.child(menu_rule(c.line)).child(menu_action(
+                "context-menu-properties",
+                "Properties  ·  i".to_string(),
+                c.select,
+                cx,
+                move |this, window, cx| this.open_properties(props_path.clone(), window, cx),
+            ));
+        }
         anchored()
             .position(menu.position)
             .snap_to_window_with_margin(px(8.))
             .child(panel)
+    }
+
+    /// A centered card over a dimmed window. Esc, Enter, `i`, a click
+    /// outside, or Close dismisses it.
+    fn properties_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.palette;
+        let dialog = self.properties.as_ref().expect("properties open");
+        let p = &dialog.props;
+        let mut rows: Vec<(&'static str, String)> = vec![
+            ("Name", p.name.clone()),
+            ("Location", p.location.clone()),
+            ("Kind", p.kind.clone()),
+        ];
+        if let Some(target) = &p.link_target {
+            rows.push(("Target", target.clone()));
+        }
+        if let Some(mime) = &p.mime {
+            rows.push(("Type", mime.clone()));
+        }
+        if p.is_dir {
+            let text = match &dialog.usage {
+                Some(usage) => props::usage_text(usage),
+                None => "Counting…".to_string(),
+            };
+            rows.push(("Contents", text));
+        } else if let Some(size) = p.size {
+            rows.push(("Size", props::size_text(size)));
+        }
+        rows.push(("Permissions", p.mode.clone()));
+        rows.push(("Owner", p.owner.clone()));
+        rows.push(("Group", p.group.clone()));
+        rows.push(("Modified", p.modified.clone()));
+        rows.push(("Accessed", p.accessed.clone()));
+        rows.push(("Created", p.created.clone()));
+        rows.push(("Inode", format!("{}  ·  {} links", p.inode, p.links)));
+        if let Some(free) = p.free {
+            rows.push(("Free space", format::format_size(free)));
+        }
+        let mut table = div().flex().flex_col().gap(px(6.)).px(px(18.)).py(px(12.));
+        for (label, value) in rows {
+            table = table.child(
+                div()
+                    .flex()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_none()
+                            .text_color(rgb(c.muted))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_color(rgb(c.text))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(value),
+                    ),
+            );
+        }
+        let card = div()
+            .id("properties")
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.close_properties(window, cx);
+            }))
+            .w(px(480.))
+            .max_w_full()
+            .bg(rgb(c.elevated))
+            .border_1()
+            .border_color(rgb(c.line))
+            .rounded(px(8.))
+            .text_size(px(13.))
+            .child(
+                div()
+                    .px(px(18.))
+                    .pt(px(14.))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .text_size(px(14.))
+                    .text_color(rgb(c.accent))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(format!("Properties  ·  {}", p.name)),
+            )
+            .child(table)
+            .child(
+                div().flex().justify_end().px(px(12.)).pb(px(10.)).child(
+                    div()
+                        .id("properties-close")
+                        .px(px(14.))
+                        .py(px(5.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgb(c.select)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                this.close_properties(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("Close"),
+                ),
+            );
+        div()
+            .id("properties-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(16.))
+            .bg(rgba(0x0000_0066))
+            .key_context("Properties")
+            .track_focus(&self.props_focus)
+            .child(card)
     }
 
     fn file_menu(
@@ -2918,6 +3175,18 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let colors = self.palette;
+        if menu.text {
+            let note_path = menu.path.clone();
+            panel = panel
+                .child(menu_action(
+                    "context-menu-beenote",
+                    "Open with BeeNote".to_string(),
+                    colors.select,
+                    cx,
+                    move |this, _window, cx| this.open_with_beenote(&note_path, cx),
+                ))
+                .child(menu_rule(colors.line));
+        }
         let Some(ext) = menu.ext.clone() else {
             let open_path = menu.path.clone();
             return panel.child(menu_action(
@@ -3023,6 +3292,17 @@ struct ContextMenu {
     position: Point<Pixels>,
     ext: Option<String>,
     apps: Vec<openers::AppChoice>,
+    /// The path is a text file, so the menu offers BeeNote.
+    text: bool,
+    /// The path as it was clicked, before links were resolved. Properties
+    /// describes this one, so a symlink shows as a link.
+    listed: PathBuf,
+}
+
+struct PropsDialog {
+    props: props::Properties,
+    /// Folder totals. `None` while the walk runs.
+    usage: Option<props::Usage>,
 }
 
 fn app_label(app: &openers::AppChoice, apps: &[openers::AppChoice]) -> String {
@@ -3255,7 +3535,7 @@ fn next_boundary(text: &str, cursor: usize) -> usize {
 
 const SCROLLBAR_PAD: f32 = 4.;
 
-struct SidebarThumb {
+struct ScrollThumb {
     /// Distance from the top of the padded track.
     y: Pixels,
     height: Pixels,
@@ -3263,14 +3543,14 @@ struct SidebarThumb {
     travel: Pixels,
 }
 
-struct SidebarBar {
-    thumb: SidebarThumb,
+struct ScrollBar {
+    thumb: ScrollThumb,
     thumb_bounds: Bounds<Pixels>,
 }
 
 /// Thumb geometry for a vertical scrollbar. `scrolled` is how far the content
 /// has moved down, and `max_scroll` is the furthest it can go.
-fn sidebar_thumb(viewport: Pixels, max_scroll: Pixels, scrolled: Pixels) -> Option<SidebarThumb> {
+fn scroll_thumb(viewport: Pixels, max_scroll: Pixels, scrolled: Pixels) -> Option<ScrollThumb> {
     if max_scroll <= px(1.) || viewport <= px(16.) {
         return None;
     }
@@ -3279,34 +3559,35 @@ fn sidebar_thumb(viewport: Pixels, max_scroll: Pixels, scrolled: Pixels) -> Opti
         .min(viewport);
     let travel = (viewport - height).max(px(1.));
     let progress = (scrolled / max_scroll).clamp(0., 1.);
-    Some(SidebarThumb {
+    Some(ScrollThumb {
         y: travel * progress,
         height,
         travel,
     })
 }
 
-fn sidebar_bar(scroll: &ScrollHandle, track: Bounds<Pixels>) -> Option<SidebarBar> {
+fn scroll_bar(scroll: &ScrollHandle, track: Bounds<Pixels>) -> Option<ScrollBar> {
     let inset = px(SCROLLBAR_PAD);
     let port = scroll.bounds();
     let viewport = (port.size.height - inset * 2.).max(px(0.));
     let max_scroll = scroll.max_offset().height;
     let scrolled = (-scroll.offset().y).max(px(0.));
-    let thumb = sidebar_thumb(viewport, max_scroll, scrolled)?;
+    let thumb = scroll_thumb(viewport, max_scroll, scrolled)?;
     let width = px(5.);
     let x = track.right() - width - px(1.);
     let y = port.top() + inset + thumb.y;
     let thumb_bounds = Bounds::from_corners(point(x, y), point(x + width, y + thumb.height));
-    Some(SidebarBar {
+    Some(ScrollBar {
         thumb,
         thumb_bounds,
     })
 }
 
-fn paint_sidebar_scroll(
+fn paint_scroll(
     track: Bounds<Pixels>,
     scroll: ScrollHandle,
     entity: Entity<Browser>,
+    which: ScrollBarId,
     window: &mut Window,
 ) {
     window.on_mouse_event({
@@ -3316,7 +3597,7 @@ fn paint_sidebar_scroll(
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
             }
-            let Some(bar) = sidebar_bar(&scroll, track) else {
+            let Some(bar) = scroll_bar(&scroll, track) else {
                 return;
             };
             if !track.contains(&event.position) {
@@ -3334,7 +3615,8 @@ fn paint_sidebar_scroll(
             };
             scroll.set_offset(point(px(0.), offset));
             entity.update(cx, |this, cx| {
-                this.sidebar_scroll_drag = Some(SidebarScrollDrag {
+                this.scroll_drag = Some(ScrollDrag {
+                    which,
                     grab_y: event.position.y,
                     start_offset: offset,
                 });
@@ -3349,10 +3631,13 @@ fn paint_sidebar_scroll(
             if phase != DispatchPhase::Bubble || !event.dragging() {
                 return;
             }
-            let Some(drag) = entity.read(cx).sidebar_scroll_drag else {
+            let Some(drag) = entity.read(cx).scroll_drag else {
                 return;
             };
-            let Some(bar) = sidebar_bar(&scroll, track) else {
+            if drag.which != which {
+                return;
+            }
+            let Some(bar) = scroll_bar(&scroll, track) else {
                 return;
             };
             let max = scroll.max_offset().height;
@@ -3372,7 +3657,7 @@ fn paint_sidebar_scroll(
                 return;
             }
             entity.update(cx, |this, cx| {
-                if this.sidebar_scroll_drag.take().is_some() {
+                if this.scroll_drag.take().is_some() {
                     cx.notify();
                 }
             });
@@ -3400,17 +3685,17 @@ fn simple_word_left(text: &str, cursor: usize) -> usize {
 mod tests {
     use gpui::px;
 
-    use super::sidebar_thumb;
+    use super::scroll_thumb;
 
     #[test]
     fn no_thumb_when_the_list_fits() {
-        assert!(sidebar_thumb(px(200.), px(0.), px(0.)).is_none());
+        assert!(scroll_thumb(px(200.), px(0.), px(0.)).is_none());
     }
 
     #[test]
     fn thumb_rests_at_the_ends_of_the_track() {
-        let top = sidebar_thumb(px(100.), px(100.), px(0.)).unwrap();
-        let bottom = sidebar_thumb(px(100.), px(100.), px(100.)).unwrap();
+        let top = scroll_thumb(px(100.), px(100.), px(0.)).unwrap();
+        let bottom = scroll_thumb(px(100.), px(100.), px(100.)).unwrap();
         assert!(top.y < px(0.5));
         assert!(bottom.y > top.y);
         assert!((bottom.y + bottom.height - px(100.)).abs() < px(0.5));
