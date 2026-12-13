@@ -80,6 +80,10 @@ struct Shared {
     progress: Mutex<Option<Arc<Progress>>>,
     /// When the tree was last written to the cache.
     cache_saved: Mutex<Option<Instant>>,
+    /// When the file list was last read again from the menu.
+    manual_reload: Mutex<Option<Instant>>,
+    /// MEGA answered EBLOCKED: send nothing more.
+    blocked: AtomicBool,
 }
 
 impl Shared {
@@ -129,8 +133,24 @@ impl Mega {
             version: AtomicU64::new(0),
             progress: Mutex::new(None),
             cache_saved: Mutex::new(None),
+            manual_reload: Mutex::new(None),
+            blocked: AtomicBool::new(false),
         });
         (Self { runtime, shared }, rx)
+    }
+
+    /// After MEGA said the account is blocked, this run of BeeFile sends
+    /// nothing more: every attempt would only add to the count.
+    fn refuse_when_blocked(&self) -> bool {
+        if !self.shared.blocked.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.shared.set_status(Status::Failed(
+            "MEGA blocked this account. BeeFile will not contact MEGA again until it restarts. \
+             Unblock the account on mega.nz first."
+                .into(),
+        ));
+        true
     }
 
     pub fn status(&self) -> Status {
@@ -144,6 +164,9 @@ impl Mega {
 
     /// Resume the session saved in the keyring. False when there is none.
     pub fn connect(&self) -> bool {
+        if self.refuse_when_blocked() {
+            return true;
+        }
         if matches!(
             self.status(),
             Status::Connecting | Status::Loading | Status::Ready
@@ -162,6 +185,19 @@ impl Mega {
                 Err(err) => return shared.set_status(Status::Failed(err)),
             };
             if let Err(err) = client.resume_session(saved.trim()).await {
+                if let Some(message) = fatal(&err).filter(|_| is_blocked(&err)) {
+                    // Keep the session: logging in again would not help, and
+                    // repeated logins are what MEGA blocks for.
+                    shared.blocked.store(true, Ordering::Relaxed);
+                    return shared.set_status(Status::Failed(message));
+                }
+                if !matches!(err, mega::Error::MegaError { .. }) {
+                    // Offline or a server hiccup: the session may still be good.
+                    return shared.set_status(Status::Failed(format!(
+                        "Could not reach MEGA ({}). Click MEGA to try again.",
+                        describe(&err)
+                    )));
+                }
                 // A session MEGA no longer knows is of no use. Ask for a login.
                 keyring_clear();
                 forget_cache();
@@ -183,6 +219,9 @@ impl Mega {
 
     /// Log in with a password, and save the session in the keyring.
     pub fn login(&self, email: String, password: String, code: Option<String>) {
+        if self.refuse_when_blocked() {
+            return;
+        }
         self.shared.set_status(Status::Connecting);
         let shared = Arc::clone(&self.shared);
         self.runtime.spawn(async move {
@@ -192,6 +231,10 @@ impl Mega {
             };
             if let Err(err) = client.login(&email, &password, code.as_deref()).await {
                 drop(password);
+                if is_blocked(&err) {
+                    shared.blocked.store(true, Ordering::Relaxed);
+                    return shared.set_status(Status::Failed(fatal(&err).unwrap_or_default()));
+                }
                 if matches!(
                     err,
                     mega::Error::MegaError {
@@ -242,6 +285,13 @@ impl Mega {
     pub fn reload(&self) {
         let client = self.shared.client.lock().unwrap().clone();
         let Some(client) = client else { return };
+        {
+            let mut last = self.shared.manual_reload.lock().unwrap();
+            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(900)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
         let shared = Arc::clone(&self.shared);
         self.runtime.spawn(async move {
             shared.set_status(Status::Loading);
@@ -467,9 +517,12 @@ async fn finish_connect(shared: Arc<Shared>, client: mega::Client) {
 /// tree again.
 async fn follow_changes(shared: Arc<Shared>, client: Arc<mega::Client>, stop: Arc<AtomicBool>) {
     let mut failures = 0u32;
+    // A full tree read is the heaviest request there is: at most one per 15 min.
+    let mut last_reload: Option<Instant> = None;
+    let mut last_quota = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        // The long wait holds no lock, so browsing and reloads never queue
-        // behind it. Only reading the ready batch takes the read lock.
+        // Never more than one change-feed round a second, whatever MEGA answers.
+        let round = Instant::now();
         let cursor = {
             let guard = shared.nodes.read().await;
             let Some(nodes) = guard.as_ref() else { return };
@@ -490,6 +543,7 @@ async fn follow_changes(shared: Arc<Shared>, client: Arc<mega::Client>, stop: Ar
         if stop.load(Ordering::Relaxed) {
             return;
         }
+        let need_reload;
         match batch {
             Ok(batch) => {
                 failures = 0;
@@ -500,29 +554,68 @@ async fn follow_changes(shared: Arc<Shared>, client: Arc<mega::Client>, stop: Ar
                         None => return,
                     }
                 };
-                if !applied {
-                    reload_tree(&shared, &client).await;
-                }
+                need_reload = !applied;
                 save_cache(&shared, false).await;
-                if let Ok(quota) = client.get_storage_quotas().await {
-                    *shared.quota.lock().unwrap() = Some((quota.memory_used, quota.memory_total));
+                if last_quota.elapsed() > Duration::from_secs(300) {
+                    last_quota = Instant::now();
+                    if let Ok(quota) = client.get_storage_quotas().await {
+                        *shared.quota.lock().unwrap() =
+                            Some((quota.memory_used, quota.memory_total));
+                    }
                 }
                 shared.bump();
             }
             Err(err) => {
-                failures += 1;
-                // A MEGA error here mostly means the feed position is too old
-                // (a long sleep, an old cache). Read the whole tree again.
-                let from_mega = matches!(err, mega::Error::MegaError { .. });
-                if from_mega || failures >= 3 {
-                    reload_tree(&shared, &client).await;
-                    save_cache(&shared, true).await;
-                    failures = 0;
-                }
                 eprintln!("beefile: MEGA change feed: {}", describe(&err));
-                tokio::time::sleep(Duration::from_secs(5 * u64::from(failures.max(1)))).await;
+                if let Some(message) = fatal(&err) {
+                    // Blocked, or the session is gone: stop talking to MEGA.
+                    if is_blocked(&err) {
+                        shared.blocked.store(true, Ordering::Relaxed);
+                    }
+                    *shared.client.lock().unwrap() = None;
+                    shared.set_status(Status::Failed(message));
+                    return;
+                }
+                failures += 1;
+                need_reload = matches!(err, mega::Error::MegaError { .. }) || failures >= 3;
+                // 10 s, 20 s, 40 s … up to 10 minutes between tries.
+                let wait = 10u64 << failures.min(6).saturating_sub(1);
+                tokio::time::sleep(Duration::from_secs(wait.min(600))).await;
             }
         }
+        if need_reload && last_reload.is_none_or(|at| at.elapsed() > Duration::from_secs(900)) {
+            last_reload = Some(Instant::now());
+            reload_tree(&shared, &client).await;
+            save_cache(&shared, true).await;
+        }
+        if let Some(rest) = Duration::from_secs(1).checked_sub(round.elapsed()) {
+            tokio::time::sleep(rest).await;
+        }
+    }
+}
+
+fn is_blocked(err: &mega::Error) -> bool {
+    matches!(
+        err,
+        mega::Error::MegaError {
+            code: mega::ErrorCode::EBLOCKED
+        }
+    )
+}
+
+/// Errors after which BeeFile must stop sending requests, with what to say.
+fn fatal(err: &mega::Error) -> Option<String> {
+    let mega::Error::MegaError { code } = err else {
+        return None;
+    };
+    match *code {
+        mega::ErrorCode::EBLOCKED => Some(
+            "MEGA has blocked this account (-16). BeeFile stopped contacting MEGA. \
+             Unblock it on mega.nz before connecting again."
+                .into(),
+        ),
+        mega::ErrorCode::ESID => Some("The MEGA session ended. Connect again to log in.".into()),
+        _ => None,
     }
 }
 

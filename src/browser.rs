@@ -2595,6 +2595,19 @@ impl Browser {
         let show_hidden = self.listing.show_hidden;
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
+            // Only download for the file the cursor rests on, not every file
+            // it passes on the way.
+            executor.timer(std::time::Duration::from_millis(350)).await;
+            let current = this
+                .update(cx, |this, _| {
+                    this.preview
+                        .as_ref()
+                        .is_some_and(|state| state.path == path && state.modified == modified)
+                })
+                .unwrap_or(false);
+            if !current {
+                return;
+            }
             let target = path.clone();
             let (data, local) = executor
                 .spawn(async move { mega_preview(&mega, &target, show_hidden) })

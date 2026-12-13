@@ -1936,6 +1936,7 @@ impl Client {
     /// hold no lock on its `Nodes` during the long wait. (BeeFile addition.)
     pub async fn wait_for_events(&self, cursor: &str) -> Result<()> {
         loop {
+            let round = tokio::time::Instant::now();
             match self.request_events(cursor).await? {
                 EventBatchResponse::Wait(response) => {
                     let wait_url = Url::parse(&response.wait_url)?;
@@ -1943,6 +1944,8 @@ impl Client {
                 }
                 EventBatchResponse::Ready(_) => return Ok(()),
             }
+            // A wait that ends at once must not become a burst of requests.
+            tokio::time::sleep_until(round + std::time::Duration::from_secs(2)).await;
         }
     }
 
