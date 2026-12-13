@@ -72,6 +72,16 @@ BeeFile will not trash or delete `/`, your home directory, or a top-level direct
 
 Places on the left include Home, the usual XDG folders that exist, `/`, and each mount under `/run/media/$USER`. Favorites are listed under Places once you add one. They are stored one path per line in `~/.config/beefile/favorites`, or under `$XDG_CONFIG_HOME` when that is set. Extension links live in `~/.config/beefile/openers`: one line is the extension, a tab, then a desktop id such as `imv.desktop` or a command. `%f` in a command is the file. The tab bar appears above the path bar once a second tab is open. Each tab keeps its own folder, history, cursor, marks, filter, and sort. Drag files over a tab to switch to it, then drop them on a folder there, or drop them on the tab itself to move them into its folder. Hold Ctrl to copy. Root and each drive under Media show how full they are: a percentage, a bar that runs from green when empty to red when full, and the free space. The path bar is clickable. A dot marks a selected file. Folder names use the accent color. Symlinks use the link color.
 
+## MEGA
+
+**MEGA** under Cloud in the sidebar opens your MEGA Cloud Drive. The first time, BeeFile asks for your email, your password (shown as dots), and a 2FA code if the account uses one. It keeps only the session, in your desktop keyring (`secret-tool`, service `mega`), never the password. Later starts resume that session.
+
+After connecting, BeeFile reads the whole file list once (about 13 s for 64,000 items) and then follows MEGA's change feed, so renames and new files made elsewhere show up. Browsing, sorting, filtering, disk usage (`u`, sizes come from the list) and the preview pane all work on MEGA. Enter on a file downloads it to `~/.cache/beefile/mega` and opens it. Text and images up to 16 MB are previewed the same way.
+
+To copy from MEGA, mark files or folders, press `y`, go to a local folder and press `p`, or drag them onto a local folder. Names already taken there are skipped. This version only reads MEGA: uploading, renaming, moving and deleting on MEGA come later. Right-click MEGA in the sidebar to read the file list again, or to disconnect and log out.
+
+`vendor/mega` is the `mega` crate 0.8.0 with three changes: it answers MEGA's proof-of-work check (HTTP 402 with `X-Hashcash`, ported from the official MEGA SDK), `Node` is `Clone`, and the client can wait for the change feed and end a session without exclusive access. `tools/mega-probe` is the test tool used to choose the crate.
+
 ## Preview
 
 The pane on the right shows the row under the cursor, so a click or a move with the keys previews it. Text files show with line numbers in the desktop's monospace font (the first 2,000 lines or 256 KB). Images show scaled to fit: PNG, JPEG, GIF, WebP, BMP, ICO, TIFF and SVG. A folder lists what is inside it. Other files show their type, size and date. The wheel scrolls the pane.

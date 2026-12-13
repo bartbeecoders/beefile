@@ -14,6 +14,7 @@ use gpui::{
 };
 use notify::Watcher;
 
+use crate::cloud::{self, Mega};
 use crate::format::{self, Crumb};
 use crate::fsops::{self, Place};
 use crate::model::{self, Kind, Listing, SortKey};
@@ -205,6 +206,9 @@ enum PromptKind {
     Trash { paths: Vec<PathBuf> },
     Delete { paths: Vec<PathBuf> },
     LinkOpen { path: PathBuf, ext: String },
+    MegaEmail,
+    MegaPassword { email: String },
+    MegaCode { email: String, password: String },
 }
 
 impl PromptKind {
@@ -222,6 +226,9 @@ impl PromptKind {
             Self::Trash { .. } => "Trash",
             Self::Delete { .. } => "Delete",
             Self::LinkOpen { .. } => "Open with",
+            Self::MegaEmail => "MEGA email",
+            Self::MegaPassword { .. } => "MEGA password",
+            Self::MegaCode { .. } => "MEGA 2FA code",
         }
     }
 }
@@ -410,6 +417,17 @@ pub struct Browser {
     preview_w: Option<Pixels>,
     layout_file: PathBuf,
     divider_drag: Option<Divider>,
+    /// MEGA cloud storage. Its folders are `mega:` paths.
+    mega: Arc<Mega>,
+    /// Last MEGA status seen, to report a change once.
+    mega_seen: cloud::Status,
+    /// Set when MEGA has no saved session: the next render asks for a login.
+    pending_mega_login: bool,
+    /// Email and password of a login waiting for a 2FA code. Dropped once
+    /// the login ends either way.
+    mega_login: Option<(String, String)>,
+    /// Where to go once a MEGA login finishes.
+    mega_goto: Option<PathBuf>,
 }
 
 /// Which divider is being dragged.
@@ -433,6 +451,9 @@ struct PreviewState {
     show_hidden: bool,
     /// None while the background read runs.
     data: Option<Preview>,
+    /// The file on disk that the preview shows: the path itself, or a
+    /// downloaded copy of a MEGA file.
+    local: Option<PathBuf>,
 }
 
 impl Browser {
@@ -444,6 +465,7 @@ impl Browser {
     ) -> Self {
         let (tx, rx) = async_channel::bounded(64);
         let (theme_tx, theme_rx) = async_channel::bounded(8);
+        let (mega, mega_rx) = Mega::new();
         let theme_file = theme::theme_file();
         let theme_id = theme::initial_choice(&theme_file);
         let resolved = theme::resolve(theme_id);
@@ -510,7 +532,14 @@ impl Browser {
             preview_w: None,
             layout_file: fsops::config_dir().join("layout"),
             divider_drag: None,
+            mega: Arc::new(mega),
+            mega_seen: cloud::Status::Off { saved: false },
+            pending_mega_login: false,
+            mega_login: None,
+            mega_goto: None,
         };
+        this.mega_seen = this.mega.status();
+        this.spawn_mega_poll(mega_rx, cx);
         this.read_layout();
         this.preview_on = std::fs::read_to_string(&this.preview_file)
             .map(|text| text.trim() != "off")
@@ -563,6 +592,11 @@ impl Browser {
     }
 
     fn arm_watcher(&mut self) {
+        if cloud::is_remote(&self.cwd) {
+            // MEGA's change feed tells about changes there.
+            self.watcher = None;
+            return;
+        }
         let tx = self.watch_tx.clone();
         let mut watcher =
             match notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
@@ -689,6 +723,10 @@ impl Browser {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>, preserve: bool) {
+        if cloud::is_remote(&self.cwd) {
+            self.reload_mega(cx, preserve);
+            return;
+        }
         self.generation += 1;
         let generation = self.generation;
         let cwd = self.cwd.clone();
@@ -738,8 +776,29 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
-        if !path.is_dir() {
+        let remote = cloud::is_remote(&path);
+        let path = if remote {
+            if cloud::is_root(&path) {
+                cloud::root()
+            } else {
+                path
+            }
+        } else {
+            std::fs::canonicalize(&path).unwrap_or(path)
+        };
+        if remote {
+            if !self.mega_ready(&path, cx) {
+                return;
+            }
+            if self.mega.status() == cloud::Status::Ready
+                && !cloud::is_root(&path)
+                && self.mega.list(&path).is_none()
+            {
+                self.error = Some(format!("Not a folder on MEGA: {}", path.display()));
+                cx.notify();
+                return;
+            }
+        } else if !path.is_dir() {
             self.error = Some(format!("Not a directory: {}", path.display()));
             cx.notify();
             return;
@@ -801,6 +860,10 @@ impl Browser {
     }
 
     fn open_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if cloud::is_remote(path) {
+            self.open_mega_file(path.to_path_buf(), cx);
+            return;
+        }
         let spec = openers::file_extension(path).and_then(|ext| self.openers.get(&ext).cloned());
         let result = match &spec {
             Some(spec) => openers::launch_spec(spec, path),
@@ -971,6 +1034,36 @@ impl Browser {
             return;
         };
         match prompt.kind {
+            PromptKind::MegaEmail => {
+                let email = prompt.text.trim().to_string();
+                self.close_prompt(false, window);
+                if email.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                self.open_prompt(PromptKind::MegaPassword { email }, String::new(), 0, window, cx);
+            }
+            PromptKind::MegaPassword { email } => {
+                let password = prompt.text.clone();
+                self.close_prompt(false, window);
+                if password.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                self.mega_login = Some((email.clone(), password.clone()));
+                self.mega.login(email, password, None);
+                cx.notify();
+            }
+            PromptKind::MegaCode { email, password } => {
+                let code = prompt.text.trim().to_string();
+                self.close_prompt(false, window);
+                if code.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                self.mega.login(email, password, Some(code));
+                cx.notify();
+            }
             PromptKind::Filter => {
                 self.close_prompt(false, window);
                 cx.notify();
@@ -1397,6 +1490,10 @@ impl Browser {
         if self.typing() {
             return;
         }
+        if cloud::is_remote(&self.cwd) {
+            self.refuse_mega_write(cx);
+            return;
+        }
         let Some(paths) = self.require_paths(cx) else {
             return;
         };
@@ -1421,6 +1518,19 @@ impl Browser {
         let sources = match clip {
             Clip::Copy(paths) | Clip::Cut(paths) => paths,
         };
+        if cloud::is_remote(&dest) {
+            self.refuse_mega_write(cx);
+            return;
+        }
+        if sources.iter().any(|path| cloud::is_remote(path)) {
+            if cut {
+                self.error = Some("Moving off MEGA is not supported yet. Copy with y instead.".into());
+                cx.notify();
+                return;
+            }
+            self.download_from_mega(sources, dest, cx);
+            return;
+        }
         self.spawn_work(cx, "Pasting…", cut, move || {
             let count = sources.len();
             for src in &sources {
@@ -1458,6 +1568,15 @@ impl Browser {
         copy: bool,
         cx: &mut Context<Self>,
     ) {
+        if cloud::is_remote(&dest) {
+            self.refuse_mega_write(cx);
+            return;
+        }
+        if paths.iter().any(|path| cloud::is_remote(path)) {
+            // From MEGA, a drop always copies.
+            self.download_from_mega(paths, dest, cx);
+            return;
+        }
         if !copy
             && paths
                 .iter()
@@ -1492,6 +1611,9 @@ impl Browser {
             return;
         }
         let paths = event.drag(cx).paths.clone();
+        if paths.iter().any(|path| cloud::is_remote(path)) {
+            return;
+        }
         if cx.start_file_drag(&paths) {
             cx.stop_active_drag(window);
             self.outgoing_drag = Some(paths);
@@ -1522,6 +1644,10 @@ impl Browser {
         if self.typing() {
             return;
         }
+        if cloud::is_remote(&self.cwd) {
+            self.refuse_mega_write(cx);
+            return;
+        }
         let Some(paths) = self.require_paths(cx) else {
             return;
         };
@@ -1537,6 +1663,10 @@ impl Browser {
         if self.typing() {
             return;
         }
+        if cloud::is_remote(&self.cwd) {
+            self.refuse_mega_write(cx);
+            return;
+        }
         let Some(paths) = self.require_paths(cx) else {
             return;
         };
@@ -1545,6 +1675,10 @@ impl Browser {
 
     fn rename_action(&mut self, _: &RenameAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.typing() {
+            return;
+        }
+        if cloud::is_remote(&self.cwd) {
+            self.refuse_mega_write(cx);
             return;
         }
         if self.listing.cursor_is_parent() {
@@ -1565,11 +1699,19 @@ impl Browser {
         if self.typing() {
             return;
         }
+        if cloud::is_remote(&self.cwd) {
+            self.refuse_mega_write(cx);
+            return;
+        }
         self.open_prompt(PromptKind::NewFile, String::new(), 0, window, cx);
     }
 
     fn new_dir(&mut self, _: &NewDir, window: &mut Window, cx: &mut Context<Self>) {
         if self.typing() {
+            return;
+        }
+        if cloud::is_remote(&self.cwd) {
+            self.refuse_mega_write(cx);
             return;
         }
         self.open_prompt(PromptKind::NewDir, String::new(), 0, window, cx);
@@ -1733,6 +1875,19 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         if self.prompt.is_some() || self.help || self.properties.is_some() {
+            return;
+        }
+        if cloud::is_remote(&path) {
+            self.menu = Some(ContextMenu {
+                listed: path.clone(),
+                path,
+                position,
+                ext: None,
+                apps: Vec::new(),
+                text: false,
+            });
+            self.focus.focus(window);
+            cx.notify();
             return;
         }
         let listed = path.clone();
@@ -1943,8 +2098,13 @@ impl Browser {
             modified,
             show_hidden,
             data: None,
+            local: None,
         });
         self.preview_scroll.set_offset(Point::default());
+        if cloud::is_remote(&path) {
+            self.load_mega_preview(path, modified, cx);
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let target = path.clone();
@@ -1956,6 +2116,7 @@ impl Browser {
                 if let Some(state) = this.preview.as_mut() {
                     if state.path == path && state.modified == modified {
                         state.data = Some(data);
+                        state.local = Some(path.clone());
                         cx.notify();
                     }
                 }
@@ -1974,6 +2135,9 @@ impl Browser {
             // Largest first, so the red rows are on top.
             self.listing.sort = SortKey::Size;
             self.listing.ascending = false;
+            if cloud::is_remote(&self.cwd) {
+                self.reload(cx, true);
+            }
             self.apply_usage_to_listing();
             self.listing.refilter();
             self.scan_sizes(cx);
@@ -2027,6 +2191,10 @@ impl Browser {
     /// workers take them one by one, so directory reads still get a thread.
     fn scan_sizes(&mut self, cx: &mut Context<Self>) {
         if !self.usage_on {
+            return;
+        }
+        if cloud::is_remote(&self.cwd) {
+            // The MEGA listing already carries folder sizes from the tree.
             return;
         }
         let todo: Vec<PathBuf> = self
@@ -2107,8 +2275,324 @@ impl Browser {
             .unwrap_or(0)
     }
 
+    /// Wakes the view when MEGA's status or tree changes.
+    fn spawn_mega_poll(&mut self, rx: async_channel::Receiver<()>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            if rx.recv().await.is_err() {
+                break;
+            }
+            while rx.try_recv().is_ok() {}
+            let alive = this.update(cx, |this, cx| this.on_mega_change(cx));
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn on_mega_change(&mut self, cx: &mut Context<Self>) {
+        let status = self.mega.status();
+        let changed = status != self.mega_seen;
+        self.mega_seen = status.clone();
+        if changed {
+            match &status {
+                cloud::Status::Connecting => self.note = Some("Connecting to MEGA…".into()),
+                cloud::Status::Loading => {
+                    self.note = Some("Reading the MEGA file list…".into())
+                }
+                cloud::Status::Ready => {
+                    self.note = Some("MEGA connected".into());
+                    self.error = None;
+                }
+                cloud::Status::NeedsCode => self.note = None,
+                cloud::Status::Failed(err) => {
+                    self.error = Some(err.clone());
+                    self.note = None;
+                }
+                cloud::Status::Off { .. } => self.note = Some("MEGA disconnected".into()),
+            }
+        }
+        if cloud::is_remote(&self.cwd) {
+            self.reload(cx, true);
+        }
+        // Any MEGA tab may now show something new.
+        self.preview = None;
+        cx.notify();
+    }
+
+    /// True when MEGA is connected. Otherwise starts connecting (from the
+    /// keyring, or by asking for a login) and returns false, unless the tree
+    /// is only still loading: then browsing waits for it.
+    fn mega_ready(&mut self, target: &Path, cx: &mut Context<Self>) -> bool {
+        match self.mega.status() {
+            cloud::Status::Ready | cloud::Status::Connecting | cloud::Status::Loading => true,
+            // A saved session resumes in the background. Go in and show it loading.
+            _ if self.mega.connect() => true,
+            _ => {
+                // No session: ask for a login, then go to `target` once connected.
+                self.pending_mega_login = true;
+                self.mega_goto = Some(target.to_path_buf());
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn reload_mega(&mut self, cx: &mut Context<Self>, preserve: bool) {
+        self.generation += 1;
+        let select = self.pending_select.clone();
+        let preserve = preserve && select.is_none();
+        self.free = self.mega.quota().map(|(used, total)| total.saturating_sub(used));
+        match self.mega.status() {
+            cloud::Status::Ready => {}
+            cloud::Status::Connecting | cloud::Status::Loading => {
+                self.listing.set_entries(Vec::new(), None, false);
+                cx.notify();
+                return;
+            }
+            _ => {
+                self.listing.set_entries(Vec::new(), None, false);
+                self.error = Some("MEGA is not connected. Click MEGA in the sidebar.".into());
+                cx.notify();
+                return;
+            }
+        }
+        match self.mega.entries(&self.cwd, self.usage_on) {
+            Some(entries) => {
+                self.listing.set_entries(entries, select.as_deref(), preserve);
+                if select.is_some() {
+                    self.pending_select = None;
+                }
+                self.follow_cursor();
+            }
+            None => {
+                // The folder went away on MEGA. Go up to what is left.
+                let mut up = self.cwd.clone();
+                while !cloud::is_root(&up) && self.mega.list(&up).is_none() {
+                    up = up.parent().map(Path::to_path_buf).unwrap_or_else(cloud::root);
+                }
+                self.error = Some(format!("{} is no longer on MEGA", self.cwd.display()));
+                self.cwd = up;
+                self.listing.set_cwd(&self.cwd);
+                if let Some(entries) = self.mega.entries(&self.cwd, self.usage_on) {
+                    self.listing.set_entries(entries, None, false);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn refuse_mega_write(&mut self, cx: &mut Context<Self>) {
+        self.error = Some(
+            "MEGA is read-only in this version: copy from it with y and p, or drag to a local folder"
+                .into(),
+        );
+        self.note = None;
+        cx.notify();
+    }
+
+    /// Download a MEGA file into the cache and open it from there.
+    fn open_mega_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let local = cloud::cache_path(&path);
+        let size = self.mega.stat(&path).map(|item| item.size);
+        let cached = size.is_some()
+            && std::fs::metadata(&local).map(|meta| meta.len()).ok() == size;
+        if cached {
+            self.open_local_copy(&local, cx);
+            return;
+        }
+        let mega = Arc::clone(&self.mega);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.note = Some(format!(
+            "Downloading {name}{}…",
+            size.map(|size| format!(" ({})", format::format_size(size)))
+                .unwrap_or_default()
+        ));
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let target = local.clone();
+            let result = executor
+                .spawn(async move { mega.download_file(&path, &target) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.note = None;
+                    this.open_local_copy(&local, cx);
+                }
+                Err(err) => {
+                    this.error = Some(err);
+                    this.note = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_local_copy(&mut self, local: &Path, cx: &mut Context<Self>) {
+        let spec = openers::file_extension(local).and_then(|ext| self.openers.get(&ext).cloned());
+        let result = match &spec {
+            Some(spec) => openers::launch_spec(spec, local),
+            None => fsops::open_with_system(local),
+        };
+        if let Err(err) = result {
+            self.error = Some(err);
+        }
+        cx.notify();
+    }
+
+    /// Copy MEGA files and folders into a local folder.
+    fn download_from_mega(&mut self, sources: Vec<PathBuf>, dest: PathBuf, cx: &mut Context<Self>) {
+        if sources.iter().any(|path| !cloud::is_remote(path)) {
+            self.error = Some("Paste MEGA items and local items separately".into());
+            cx.notify();
+            return;
+        }
+        let mega = Arc::clone(&self.mega);
+        self.spawn_work(cx, "Downloading from MEGA…", false, move || {
+            mega.download_into(&sources, &dest)
+        });
+    }
+
+    /// The preview for a MEGA path: a folder from the tree, a small file
+    /// downloaded into the cache first.
+    fn load_mega_preview(
+        &mut self,
+        path: PathBuf,
+        modified: Option<std::time::SystemTime>,
+        cx: &mut Context<Self>,
+    ) {
+        let mega = Arc::clone(&self.mega);
+        let show_hidden = self.listing.show_hidden;
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let target = path.clone();
+            let (data, local) = executor
+                .spawn(async move { mega_preview(&mega, &target, show_hidden) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(state) = this.preview.as_mut() {
+                    if state.path == path && state.modified == modified {
+                        state.data = Some(data);
+                        state.local = local;
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn mega_menu(&self, panel: gpui::Stateful<gpui::Div>, path: &Path, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let c = self.palette;
+        if cloud::is_root(path) {
+            return self.mega_account_items(panel, cx);
+        }
+        let item = self.mega.stat(path);
+        let mut panel = panel;
+        if let Some(item) = item.filter(|item| !cloud::is_root(&item.path)) {
+            let copy_path = path.to_path_buf();
+            let open_path = path.to_path_buf();
+            panel = panel
+                .child(menu_action(
+                    "mega-open",
+                    if item.is_dir {
+                        "Open".to_string()
+                    } else {
+                        "Download and open  ·  Enter".to_string()
+                    },
+                    c.select,
+                    cx,
+                    move |this, window, cx| {
+                        this.menu = None;
+                        if cloud::is_remote(&open_path) && this.mega.list(&open_path).is_some() {
+                            this.navigate(open_path.clone(), true, None, window, cx);
+                        } else {
+                            this.open_mega_file(open_path.clone(), cx);
+                        }
+                    },
+                ))
+                .child(menu_action(
+                    "mega-copy",
+                    "Copy, then paste in a local folder  ·  y".to_string(),
+                    c.select,
+                    cx,
+                    move |this, _window, cx| {
+                        this.menu = None;
+                        let paths = if this.marks.contains(&copy_path) {
+                            this.action_owned()
+                        } else {
+                            vec![copy_path.clone()]
+                        };
+                        let count = paths.len();
+                        this.clipboard = Some(Clip::Copy(paths));
+                        this.note = Some(format!("Copied {count} from MEGA. Paste with p in a local folder."));
+                        this.error = None;
+                        cx.notify();
+                    },
+                ))
+                .child(menu_rule(c.line));
+        }
+        self.mega_account_items(panel, cx)
+    }
+
+    fn mega_account_items(&self, panel: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let c = self.palette;
+        match self.mega.status() {
+            cloud::Status::Ready | cloud::Status::Loading | cloud::Status::Connecting => panel
+                .child(menu_action(
+                    "mega-refresh",
+                    "Read the MEGA file list again".to_string(),
+                    c.select,
+                    cx,
+                    |this, _window, cx| {
+                        this.menu = None;
+                        this.mega.reload();
+                        cx.notify();
+                    },
+                ))
+                .child(menu_action(
+                    "mega-logout",
+                    "Disconnect MEGA and log out".to_string(),
+                    c.select,
+                    cx,
+                    |this, window, cx| {
+                        this.menu = None;
+                        this.mega.logout();
+                        if cloud::is_remote(&this.cwd) {
+                            let home = this.home.clone();
+                            this.navigate(home, true, None, window, cx);
+                        }
+                        cx.notify();
+                    },
+                )),
+            _ => panel.child(menu_action(
+                "mega-login",
+                "Connect to MEGA".to_string(),
+                c.select,
+                cx,
+                |this, window, cx| {
+                    this.menu = None;
+                    this.navigate(cloud::root(), true, None, window, cx);
+                },
+            )),
+        }
+    }
+
     fn show_properties(&mut self, _: &ShowProperties, window: &mut Window, cx: &mut Context<Self>) {
         if self.typing() {
+            return;
+        }
+        if cloud::is_remote(&self.cwd) {
+            self.error = Some("Properties are not available on MEGA yet".into());
+            cx.notify();
             return;
         }
         let Some(info) = self.listing.cursor_info() else {
@@ -2242,8 +2726,12 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
-        if !path.is_dir() {
+        let path = if cloud::is_remote(&path) {
+            path
+        } else {
+            std::fs::canonicalize(&path).unwrap_or(path)
+        };
+        if !cloud::is_remote(&path) && !path.is_dir() {
             self.error = Some(format!("Not a directory: {}", path.display()));
             cx.notify();
             return;
@@ -2352,6 +2840,31 @@ impl Render for Browser {
         let show_preview = self.preview_on && !self.help && pane_w >= px(PREVIEW_MIN);
         if show_preview {
             self.sync_preview(cx);
+        }
+        if self.prompt.is_none() {
+            if std::mem::take(&mut self.pending_mega_login) {
+                self.open_prompt(PromptKind::MegaEmail, String::new(), 0, window, cx);
+            } else if self.mega.status() == cloud::Status::NeedsCode {
+                if let Some((email, password)) = self.mega_login.take() {
+                    self.note = Some("This account uses 2FA. Enter the 6-digit code.".into());
+                    self.open_prompt(PromptKind::MegaCode { email, password }, String::new(), 0, window, cx);
+                }
+            }
+        }
+        match self.mega.status() {
+            cloud::Status::Ready => {
+                self.mega_login = None;
+                if let Some(target) = self.mega_goto.take() {
+                    self.navigate(target, true, None, window, cx);
+                }
+            }
+            cloud::Status::Failed(_) | cloud::Status::Off { .. } => {
+                self.mega_login = None;
+                if self.prompt.is_none() {
+                    self.mega_goto = None;
+                }
+            }
+            _ => {}
         }
         let crumbs = format::crumbs(&self.cwd, &self.home);
         let menu = self.menu.clone();
@@ -2666,6 +3179,17 @@ impl Browser {
                 list = list.child(self.place_row(("fav", index), label, path, None, cx));
             }
         }
+        list = list.child(section_label("Cloud", c.dim));
+        let mega_space = self.mega.quota().map(|(used, total)| fsops::DiskSpace {
+            used,
+            avail: total.saturating_sub(used),
+        });
+        let mega_label = match self.mega.status() {
+            cloud::Status::Connecting => "MEGA  ·  connecting…".to_string(),
+            cloud::Status::Loading => "MEGA  ·  loading…".to_string(),
+            _ => "MEGA".to_string(),
+        };
+        list = list.child(self.place_row("mega", mega_label, cloud::root(), mega_space, cx));
         if !self.media.is_empty() {
             list = list.child(section_label("Media", c.dim));
             for (index, place) in self.media.iter().enumerate() {
@@ -3068,7 +3592,7 @@ impl Browser {
                 }
                 Some(Preview::Image) => body.child(
                     div().size_full().p(px(12.)).child(
-                        gpui::img(state.path.clone())
+                        gpui::img(state.local.clone().unwrap_or_else(|| state.path.clone()))
                             .size_full()
                             .object_fit(gpui::ObjectFit::ScaleDown),
                     ),
@@ -3705,6 +4229,7 @@ impl Browser {
         };
         let title = format::display_path(&path, &self.home);
         let c = self.palette;
+        let remote = cloud::is_remote(&path);
         let mut panel = div()
             .id("context-menu")
             .occlude()
@@ -3731,6 +4256,12 @@ impl Browser {
                     .text_ellipsis()
                     .child(title),
             );
+        if remote {
+            return anchored()
+                .position(menu.position)
+                .snap_to_window_with_margin(px(8.))
+                .child(self.mega_menu(panel, &path, cx));
+        }
         if is_file {
             panel = self.file_menu(panel, &menu, cx);
         } else if is_dir {
@@ -4276,6 +4807,52 @@ fn place_usage(label: String, space: fsops::DiskSpace, c: Palette, active: bool)
         )))
 }
 
+/// What the preview pane shows for a MEGA path, and the local file behind it.
+fn mega_preview(mega: &Mega, path: &Path, show_hidden: bool) -> (Preview, Option<PathBuf>) {
+    let Some(item) = mega.stat(path) else {
+        return (Preview::Error("Not on MEGA".into()), None);
+    };
+    if item.is_dir {
+        let mut names: Vec<(String, bool)> = mega
+            .list(path)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|child| (child.name, child.is_dir))
+            .collect();
+        let hidden = names
+            .iter()
+            .filter(|(name, _)| model::is_hidden_name(name))
+            .count();
+        if !show_hidden {
+            names.retain(|(name, _)| !model::is_hidden_name(name));
+        }
+        let dirs = names.iter().filter(|(_, dir)| *dir).count();
+        let files = names.len() - dirs;
+        names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| model::natural_cmp(&a.0, &b.0)));
+        names.truncate(500);
+        return (
+            Preview::Folder {
+                names,
+                dirs,
+                files,
+                hidden: if show_hidden { 0 } else { hidden },
+            },
+            None,
+        );
+    }
+    if item.size > cloud::PREVIEW_LIMIT {
+        return (Preview::Binary, None);
+    }
+    let local = cloud::cache_path(path);
+    let cached = std::fs::metadata(&local).map(|meta| meta.len()).ok() == Some(item.size);
+    if !cached {
+        if let Err(err) = mega.download_file(path, &local) {
+            return (Preview::Error(err), None);
+        }
+    }
+    (preview::load(&local, show_hidden), Some(local))
+}
+
 fn section_label(text: &'static str, dim: u32) -> gpui::Div {
     div()
         .px(px(16.))
@@ -4318,6 +4895,15 @@ fn prompt_message(prompt: &PromptState) -> String {
         }
         PromptKind::LinkOpen { ext, .. } if prompt.text.is_empty() => {
             format!("command for .{ext}|")
+        }
+        PromptKind::MegaPassword { email } => {
+            format!(
+                "{}|   for {email}. BeeFile keeps only the session, in your keyring.",
+                "•".repeat(prompt.text.chars().count())
+            )
+        }
+        PromptKind::MegaEmail if prompt.text.is_empty() => {
+            "|   the email of your MEGA account".into()
         }
         _ => {
             let cursor = prompt.cursor.min(prompt.text.len());

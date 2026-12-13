@@ -12,6 +12,11 @@ gpui = { version = "0.2.2", default-features = false, features = ["wayland"] }
 async-channel = "2"
 libc = "0.2"
 notify = "6.1"
+# MEGA cloud storage (src/cloud.rs). vendor/mega is patched, see [patch.crates-io].
+mega = "0.8"
+reqwest = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "fs", "sync"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -29,3 +34,5 @@ opt-level = 2
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
 gpui = { path = "vendor/gpui" }
+# mega 0.8.0 plus MEGA's hashcash answer, Node: Clone, and Client::end_session.
+mega = { path = "vendor/mega" }

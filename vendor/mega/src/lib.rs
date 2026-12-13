@@ -378,6 +378,20 @@ impl Client {
     }
 
     /// Logs out of the current session with MEGA.
+    /// Ends the session on MEGA's side without needing `&mut self`, so a
+    /// client shared between tasks can be logged out. Later requests on this
+    /// client fail. (BeeFile addition.)
+    pub async fn end_session(&self) -> Result<()> {
+        let request = Request::Logout {};
+        let responses = self.send_requests(&[request]).await?;
+
+        match responses.as_slice() {
+            [Response::Error(ErrorCode::OK)] => Ok(()),
+            [Response::Error(code)] => Err(Error::from(*code)),
+            _ => Err(Error::InvalidResponseType),
+        }
+    }
+
     pub async fn logout(&mut self) -> Result<()> {
         let request = Request::Logout {};
         let responses = self.send_requests(&[request]).await?;
@@ -1898,6 +1912,21 @@ impl Client {
     }
 
     /// Retrieves MEGA events, or efficiently waits for new ones if none are currently available.
+    /// Waits, without needing the nodes, until MEGA has events after `cursor`.
+    /// A following `wait_events` then returns at once. This lets the caller
+    /// hold no lock on its `Nodes` during the long wait. (BeeFile addition.)
+    pub async fn wait_for_events(&self, cursor: &str) -> Result<()> {
+        loop {
+            match self.request_events(cursor).await? {
+                EventBatchResponse::Wait(response) => {
+                    let wait_url = Url::parse(&response.wait_url)?;
+                    self.client.get(wait_url).await?;
+                }
+                EventBatchResponse::Ready(_) => return Ok(()),
+            }
+        }
+    }
+
     pub async fn wait_events(&self, nodes: &Nodes) -> Result<EventBatch> {
         let session = self
             .state
@@ -2377,7 +2406,8 @@ impl EventBatch {
 }
 
 /// Represents a node stored in MEGA (either a file or a folder).
-#[derive(Debug, PartialEq)]
+// BeeFile: Clone, so a transfer can hold its own copy instead of a lock on the tree.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     /// The name of the node.
     pub(crate) name: String,
@@ -2599,6 +2629,11 @@ impl Nodes {
     /// Creates a borrowing iterator over the nodes.
     pub fn iter(&self) -> impl Iterator<Item = &Node> {
         self.nodes.values()
+    }
+
+    /// Where the change feed continues from. (BeeFile addition.)
+    pub fn event_cursor(&self) -> &str {
+        &self.event_cursor
     }
 
     pub fn apply_events(&mut self, events: EventBatch) -> Result<()> {
