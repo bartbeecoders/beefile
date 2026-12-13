@@ -44,8 +44,10 @@ The Wayland app id is `BeeFile`, so a Hyprland rule can match it by that name.
 | Space | Mark, then move down |
 | `y` `x` `p` | Copy, cut, paste |
 | Drag | Move onto a folder, a place, or the path bar. Hold Ctrl to copy (shows +). Ctrl-drop onto a name that is already taken, in the same folder or another tab's folder, makes `name (copy)`, then `name (copy 2)`. Drag past the window edge to drop into another app, such as Cursor or a terminal. A drop from another app copies |
-| Right-click a folder | Add or remove a favorite, or open foot or Cursor there |
-| Right-click a file | Open a text file in BeeNote, or link its extension to an app. Enter uses that link |
+| Right-click a folder | Add or remove a favorite, open foot or Cursor there, or copy its path |
+| Right-click a file | Open a text file in BeeNote, link its extension to an app, or copy its path. Enter uses the link |
+| `Y` or Ctrl-C | Copy the path of the file under the cursor. Also in the right-click menu |
+| `v` | Show or hide the preview pane |
 | `i` or Alt-Enter | Properties: kind, size (a folder is counted in the background), permissions, owner, times. Also in the right-click menu |
 | `d` or Delete | Trash |
 | Shift-D or Shift-Delete | Delete permanently, after confirm |
@@ -56,6 +58,7 @@ The Wayland app id is `BeeFile`, so a Hyprland rule can match it by that name.
 | `.` or Ctrl-H | Show or hide hidden files |
 | `s` / `S` | Change sort column / reverse |
 | `t` | Cycle color theme |
+| `u` | Disk usage: show folder sizes and tint rows green (small) to red (largest) |
 | `?` | Help inside the window |
 | `q` or Ctrl-Q | Quit |
 
@@ -67,7 +70,19 @@ BeeFile will not trash or delete `/`, your home directory, or a top-level direct
 
 ## Layout
 
-Places on the left include Home, the usual XDG folders that exist, `/`, and each mount under `/run/media/$USER`. Favorites are listed under Places once you add one. They are stored one path per line in `~/.config/beefile/favorites`, or under `$XDG_CONFIG_HOME` when that is set. Extension links live in `~/.config/beefile/openers`: one line is the extension, a tab, then a desktop id such as `imv.desktop` or a command. `%f` in a command is the file. The tab bar appears above the path bar once a second tab is open. Each tab keeps its own folder, history, cursor, marks, filter, and sort. Drag files over a tab to switch to it, then drop them on a folder there, or drop them on the tab itself to move them into its folder. Hold Ctrl to copy. The path bar is clickable. A dot marks a selected file. Folder names use the accent color. Symlinks use the link color.
+Places on the left include Home, the usual XDG folders that exist, `/`, and each mount under `/run/media/$USER`. Favorites are listed under Places once you add one. They are stored one path per line in `~/.config/beefile/favorites`, or under `$XDG_CONFIG_HOME` when that is set. Extension links live in `~/.config/beefile/openers`: one line is the extension, a tab, then a desktop id such as `imv.desktop` or a command. `%f` in a command is the file. The tab bar appears above the path bar once a second tab is open. Each tab keeps its own folder, history, cursor, marks, filter, and sort. Drag files over a tab to switch to it, then drop them on a folder there, or drop them on the tab itself to move them into its folder. Hold Ctrl to copy. Root and each drive under Media show how full they are: a percentage, a bar that runs from green when empty to red when full, and the free space. The path bar is clickable. A dot marks a selected file. Folder names use the accent color. Symlinks use the link color.
+
+## Preview
+
+The pane on the right shows the row under the cursor, so a click or a move with the keys previews it. Text files show with line numbers in the desktop's monospace font (the first 2,000 lines or 256 KB). Images show scaled to fit: PNG, JPEG, GIF, WebP, BMP, ICO, TIFF and SVG. A folder lists what is inside it. Other files show their type, size and date. The wheel scrolls the pane.
+
+`v` shows or hides the pane, and BeeFile remembers the choice in `~/.config/beefile/preview`. Drag the line between the panes to resize the sidebar or the preview; double-click a line to put its default width back. Widths are saved in `~/.config/beefile/layout`, and the file list always keeps at least 420 px. The pane steps aside when the window is too narrow to fit it beside the file list.
+
+## Disk usage
+
+`u` turns disk usage mode on or off. Each folder in the current folder is measured in the background, and its total size fills the Size column as it comes in (`…` while it is still being counted). The list switches to size, largest first. Rows are tinted from green to red by their share of the largest item shown, so the folders that hold the most data stand out in red. The status bar shows the total for the folder, hidden items included. When hidden files are not shown, it also says how much of that total is hidden (`.` shows them).
+
+The mode stays on as you browse, in every tab. A walk counts apparent file sizes, like `du -sbx`: it stays on one filesystem, does not follow links, counts hard links once, and skips /proc, /sys and other kernel filesystems. Sizes are kept while BeeFile runs. Ctrl-R, or any copy, move or delete done in BeeFile, measures again.
 
 ## Themes
 
