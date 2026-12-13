@@ -1,2 +1,4 @@
 /target
 **/*.rs.bk
+/tools/mega-probe/target
+/tools/mega-probe/probe-downloads
