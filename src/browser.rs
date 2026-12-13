@@ -2629,6 +2629,11 @@ impl Browser {
     fn mega_menu(&self, panel: gpui::Stateful<gpui::Div>, path: &Path, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let c = self.palette;
         if cloud::is_root(path) {
+            let panel = if self.in_cwd(path) {
+                self.new_items(panel, cx).child(menu_rule(c.line))
+            } else {
+                panel
+            };
             return self.mega_account_items(panel, cx);
         }
         let item = self.mega.stat(path);
@@ -2729,6 +2734,9 @@ impl Browser {
                 ))
                 .child(menu_rule(c.line));
         }
+        if self.in_cwd(path) {
+            panel = self.new_items(panel, cx).child(menu_rule(c.line));
+        }
         self.mega_account_items(panel, cx)
     }
 
@@ -2739,6 +2747,38 @@ impl Browser {
         } else {
             vec![path.to_path_buf()]
         }
+    }
+
+    /// The menu is for the current folder or something listed in it, so
+    /// "New folder" there means here. Not from the sidebar or breadcrumbs.
+    fn in_cwd(&self, path: &Path) -> bool {
+        path == self.cwd || path.parent() == Some(self.cwd.as_path())
+    }
+
+    /// "New folder" and "New file" in the current folder, for the menus.
+    fn new_items(&self, panel: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let c = self.palette;
+        panel
+            .child(menu_action(
+                "context-menu-new-dir",
+                "New folder  ·  Shift-N".to_string(),
+                c.select,
+                cx,
+                |this, window, cx| {
+                    this.menu = None;
+                    this.open_prompt(PromptKind::NewDir, String::new(), 0, window, cx);
+                },
+            ))
+            .child(menu_action(
+                "context-menu-new-file",
+                "New file  ·  n".to_string(),
+                c.select,
+                cx,
+                |this, window, cx| {
+                    this.menu = None;
+                    this.open_prompt(PromptKind::NewFile, String::new(), 0, window, cx);
+                },
+            ))
     }
 
     fn mega_account_items(&self, panel: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -4517,6 +4557,9 @@ impl Browser {
         } else {
             "Show hidden files"
         };
+        if self.in_cwd(&menu.listed) {
+            panel = self.new_items(panel.child(menu_rule(c.line)), cx);
+        }
         panel = panel.child(menu_rule(c.line)).child(menu_action(
             "context-menu-hidden",
             format!("{hidden_label}  ·  Ctrl-H"),

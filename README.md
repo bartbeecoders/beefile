@@ -52,7 +52,7 @@ The Wayland app id is `BeeFile`, so a Hyprland rule can match it by that name.
 | `d` or Delete | Trash |
 | Shift-D or Shift-Delete | Delete permanently, after confirm |
 | `r` or F2 | Rename |
-| `n` / Shift-N | New file / new folder |
+| `n` / Shift-N | New file / new folder (also on the right-click menu of the list) |
 | `/` | Filter |
 | Ctrl-L | Go to a path |
 | `.` or Ctrl-H | Show or hide hidden files |
