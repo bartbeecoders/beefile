@@ -3,8 +3,10 @@ mod format;
 mod fsops;
 mod model;
 mod openers;
+mod preview;
 mod props;
 mod theme;
+mod usage;
 mod version;
 
 use std::path::PathBuf;

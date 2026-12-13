@@ -11,6 +11,42 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct Place {
     pub label: String,
     pub path: PathBuf,
+    /// Fill of the filesystem, for Root and each drive under Media.
+    pub space: Option<DiskSpace>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpace {
+    /// Bytes in use.
+    pub used: u64,
+    /// Bytes still free for this user.
+    pub avail: u64,
+}
+
+impl DiskSpace {
+    /// Share in use, 0.0 to 1.0, the way `df` counts it: space kept back for
+    /// root is left out, so a full disk reads 100%.
+    pub fn fraction(&self) -> f32 {
+        let total = self.used + self.avail;
+        if total == 0 {
+            return 0.0;
+        }
+        (self.used as f64 / total as f64) as f32
+    }
+}
+
+pub fn disk_space(path: &Path) -> Option<DiskSpace> {
+    let text = path.as_os_str().to_string_lossy();
+    let c = std::ffi::CString::new(text.as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 || stat.f_blocks == 0 {
+        return None;
+    }
+    let unit = stat.f_frsize as u64;
+    Some(DiskSpace {
+        used: (stat.f_blocks as u64).saturating_sub(stat.f_bfree as u64) * unit,
+        avail: stat.f_bavail as u64 * unit,
+    })
 }
 
 pub fn home_dir() -> PathBuf {
@@ -547,6 +583,7 @@ pub fn places() -> (Vec<Place>, Vec<Place>) {
     let mut main = vec![Place {
         label: "Home".into(),
         path: home.clone(),
+        space: None,
     }];
     for (label, folder) in [
         ("Documents", "Documents"),
@@ -561,12 +598,14 @@ pub fn places() -> (Vec<Place>, Vec<Place>) {
             main.push(Place {
                 label: label.into(),
                 path,
+                space: None,
             });
         }
     }
     main.push(Place {
         label: "Root".into(),
         path: PathBuf::from("/"),
+        space: disk_space(Path::new("/")),
     });
 
     let mut media = Vec::new();
@@ -578,6 +617,7 @@ pub fn places() -> (Vec<Place>, Vec<Place>) {
                 .filter(|item| item.path().is_dir())
                 .map(|item| Place {
                     label: item.file_name().to_string_lossy().into_owned(),
+                    space: disk_space(&item.path()),
                     path: item.path(),
                 })
                 .collect();

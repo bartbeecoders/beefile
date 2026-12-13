@@ -14,3 +14,7 @@ Create a branch for:
 ability to have color themes, one of the themes should be the omarchy selected theme
 
 Add a right click properties dialog showing info about the file or folder
+
+Can you improve BeeFile with the following functionality:
+It could be usefull that the user sees what folder takes the most space on a drive or within a folder.
+Use a background color scheme so it indicates the folders that have the most data in red, less data in green.

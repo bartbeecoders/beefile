@@ -1,7 +1,9 @@
 //! Keyboard-first file manager view.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -16,8 +18,10 @@ use crate::format::{self, Crumb};
 use crate::fsops::{self, Place};
 use crate::model::{self, Kind, Listing, SortKey};
 use crate::openers;
+use crate::preview::{self, Preview};
 use crate::props;
 use crate::theme::{self, Palette};
+use crate::usage::{self, Measure};
 
 actions!(
     beefile,
@@ -62,6 +66,8 @@ actions!(
         NextTab,
         PrevTab,
         ShowProperties,
+        ToggleUsage,
+        TogglePreview,
     ]
 );
 
@@ -90,6 +96,7 @@ const HELP: &[(&str, &str)] = &[
     ("Right-click a folder", "Favorite, or open foot or Cursor"),
     ("Right-click a file", "BeeNote for text, or link an app"),
     ("i  Alt-Enter", "Properties"),
+    ("v", "Show or hide the preview pane"),
     ("Y  Ctrl-C", "Copy path"),
     ("d  Delete", "Move to trash"),
     ("Shift-D  Shift-Delete", "Delete permanently"),
@@ -100,6 +107,7 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl-L", "Go to path"),
     (".  Ctrl-H", "Show hidden files"),
     ("s    S", "Cycle sort / reverse"),
+    ("u", "Disk usage: folder sizes, red is largest"),
     ("t", "Cycle color theme"),
     ("Ctrl-R  F5", "Refresh"),
     ("?", "Help"),
@@ -139,6 +147,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("s", CycleSort, Some("BeeFile")),
         KeyBinding::new("shift-s", ToggleSortDir, Some("BeeFile")),
         KeyBinding::new("t", CycleTheme, Some("BeeFile")),
+        KeyBinding::new("u", ToggleUsage, Some("BeeFile")),
+        KeyBinding::new("v", TogglePreview, Some("BeeFile")),
         KeyBinding::new("ctrl-r", Refresh, Some("BeeFile")),
         KeyBinding::new("f5", Refresh, Some("BeeFile")),
         KeyBinding::new("y", Yank, Some("BeeFile")),
@@ -315,6 +325,8 @@ impl Tab {
 enum ScrollBarId {
     Sidebar,
     List,
+    Help,
+    Preview,
 }
 
 /// Grab point for a drag of a scrollbar.
@@ -331,6 +343,7 @@ pub struct Browser {
     prompt_focus: FocusHandle,
     scroll: UniformListScrollHandle,
     sidebar_scroll: ScrollHandle,
+    help_scroll: ScrollHandle,
     scroll_drag: Option<ScrollDrag>,
     cwd: PathBuf,
     home: PathBuf,
@@ -378,6 +391,48 @@ pub struct Browser {
     /// active tab's state is in the fields above.
     tabs: Vec<Tab>,
     active_tab: usize,
+    /// Disk usage mode: folders get their total size, rows a green-to-red tint.
+    usage_on: bool,
+    /// Folder sizes already measured, shared by every tab.
+    usage_cache: HashMap<PathBuf, Measure>,
+    /// Folders queued or being measured for the current folder.
+    usage_pending: HashSet<PathBuf>,
+    /// Set to stop the walks in flight. Replaced on each new batch.
+    usage_cancel: Arc<AtomicBool>,
+    /// The preview pane on the right. Saved in `preview_file`.
+    preview_on: bool,
+    preview_file: PathBuf,
+    preview: Option<PreviewState>,
+    preview_scroll: ScrollHandle,
+    /// Pane widths, saved in `layout_file`. `preview_w` None means about 40%
+    /// of the space beside the sidebar.
+    sidebar_w: Pixels,
+    preview_w: Option<Pixels>,
+    layout_file: PathBuf,
+    divider_drag: Option<Divider>,
+}
+
+/// Which divider is being dragged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Divider {
+    Sidebar,
+    Preview,
+}
+
+const SIDEBAR_W: f32 = 196.0;
+const SIDEBAR_MIN: f32 = 120.0;
+const SIDEBAR_MAX: f32 = 480.0;
+const PREVIEW_MIN: f32 = 220.0;
+/// The file list keeps at least this much room for its names.
+const LIST_MIN: f32 = 420.0;
+
+/// What the preview pane holds: the row it is for, and its contents once read.
+struct PreviewState {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    show_hidden: bool,
+    /// None while the background read runs.
+    data: Option<Preview>,
 }
 
 impl Browser {
@@ -403,6 +458,7 @@ impl Browser {
             prompt_focus,
             scroll: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
+            help_scroll: ScrollHandle::new(),
             scroll_drag: None,
             home: fsops::home_dir(),
             cwd,
@@ -442,7 +498,23 @@ impl Browser {
             forward: Vec::new(),
             tabs: vec![slot],
             active_tab: 0,
+            usage_on: false,
+            usage_cache: HashMap::new(),
+            usage_pending: HashSet::new(),
+            usage_cancel: Arc::new(AtomicBool::new(false)),
+            preview_on: true,
+            preview_file: fsops::config_dir().join("preview"),
+            preview: None,
+            preview_scroll: ScrollHandle::new(),
+            sidebar_w: px(SIDEBAR_W),
+            preview_w: None,
+            layout_file: fsops::config_dir().join("layout"),
+            divider_drag: None,
         };
+        this.read_layout();
+        this.preview_on = std::fs::read_to_string(&this.preview_file)
+            .map(|text| text.trim() != "off")
+            .unwrap_or(true);
         this.refresh_places();
         this.favorites = fsops::read_favorites(&this.favorites_file);
         this.openers = openers::read_openers(&this.openers_file);
@@ -635,8 +707,11 @@ impl Browser {
                 match listed {
                     Ok(snap) => {
                         this.free = snap.free;
+                        let mut entries = snap.entries;
+                        this.apply_usage(&mut entries);
                         this.listing
-                            .set_entries(snap.entries, select.as_deref(), preserve);
+                            .set_entries(entries, select.as_deref(), preserve);
+                        this.scan_sizes(cx);
                         if select.is_some() {
                             this.pending_select = None;
                         }
@@ -681,6 +756,7 @@ impl Browser {
         self.listing.set_cwd(&self.cwd);
         self.listing.query.clear();
         if changed {
+            self.stop_usage_scans();
             self.marks.clear();
             self.listing.entries.clear();
             self.listing.rows.clear();
@@ -880,6 +956,9 @@ impl Browser {
                         this.note = None;
                     }
                 }
+                // A copy, move, or delete changes folder sizes and drive fill.
+                this.reset_usage();
+                this.refresh_places();
                 this.reload(cx, true);
             })
             .ok();
@@ -1184,12 +1263,20 @@ impl Browser {
         if self.typing() {
             return;
         }
+        if self.help {
+            self.scroll_help(px(ROW_H), cx);
+            return;
+        }
         self.listing.move_by(1);
         self.reveal(cx);
     }
 
     fn move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
         if self.typing() {
+            return;
+        }
+        if self.help {
+            self.scroll_help(px(-ROW_H), cx);
             return;
         }
         self.listing.move_by(-1);
@@ -1200,12 +1287,20 @@ impl Browser {
         if self.typing() {
             return;
         }
+        if self.help {
+            self.scroll_help(px(-1e6), cx);
+            return;
+        }
         self.listing.move_to(0);
         self.reveal(cx);
     }
 
     fn move_bottom(&mut self, _: &MoveBottom, _: &mut Window, cx: &mut Context<Self>) {
         if self.typing() {
+            return;
+        }
+        if self.help {
+            self.scroll_help(px(1e6), cx);
             return;
         }
         self.listing.move_to(usize::MAX);
@@ -1216,6 +1311,10 @@ impl Browser {
         if self.typing() {
             return;
         }
+        if self.help {
+            self.scroll_help(px(ROW_H * 10.), cx);
+            return;
+        }
         self.listing.move_by(16);
         self.reveal(cx);
     }
@@ -1224,8 +1323,21 @@ impl Browser {
         if self.typing() {
             return;
         }
+        if self.help {
+            self.scroll_help(px(-ROW_H * 10.), cx);
+            return;
+        }
         self.listing.move_by(-16);
         self.reveal(cx);
+    }
+
+    /// Scroll the help page by `delta`. Positive moves down.
+    fn scroll_help(&mut self, delta: Pixels, cx: &mut Context<Self>) {
+        let max = self.help_scroll.max_offset().height;
+        let mut offset = self.help_scroll.offset();
+        offset.y = (offset.y - delta).clamp(-max, px(0.));
+        self.help_scroll.set_offset(offset);
+        cx.notify();
     }
 
     fn toggle_hidden(&mut self, _: &ToggleHidden, _: &mut Window, cx: &mut Context<Self>) {
@@ -1263,6 +1375,7 @@ impl Browser {
             return;
         }
         self.refresh_places();
+        self.reset_usage();
         self.reload(cx, true);
     }
 
@@ -1392,8 +1505,14 @@ impl Browser {
         let Some(info) = self.listing.cursor_info() else {
             return;
         };
-        let text = info.path.display().to_string();
+        let path = info.path.to_path_buf();
+        self.copy_path_of(&path, cx);
+    }
+
+    fn copy_path_of(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let text = path.display().to_string();
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.menu = None;
         self.note = Some("Path copied".into());
         self.error = None;
         cx.notify();
@@ -1480,6 +1599,7 @@ impl Browser {
         }
         self.menu = None;
         self.help = !self.help;
+        self.help_scroll.set_offset(Point::default());
         cx.notify();
     }
 
@@ -1778,6 +1898,215 @@ impl Browser {
         cx.notify();
     }
 
+    fn toggle_preview(&mut self, _: &TogglePreview, _: &mut Window, cx: &mut Context<Self>) {
+        if self.typing() {
+            return;
+        }
+        self.preview_on = !self.preview_on;
+        self.preview = None;
+        let saved = std::fs::create_dir_all(fsops::config_dir()).and_then(|()| {
+            std::fs::write(
+                &self.preview_file,
+                if self.preview_on { "on\n" } else { "off\n" },
+            )
+        });
+        match saved {
+            Ok(()) => {
+                self.note = Some(if self.preview_on {
+                    "Preview on".into()
+                } else {
+                    "Preview off".into()
+                });
+                self.error = None;
+            }
+            Err(err) => self.error = Some(format!("Saving preview setting: {err}")),
+        }
+        cx.notify();
+    }
+
+    /// Start reading the row under the cursor when the pane shows something else.
+    fn sync_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(info) = self.listing.cursor_info() else {
+            self.preview = None;
+            return;
+        };
+        let path = info.path.to_path_buf();
+        let modified = info.modified;
+        let show_hidden = self.listing.show_hidden;
+        if self.preview.as_ref().is_some_and(|have| {
+            have.path == path && have.modified == modified && have.show_hidden == show_hidden
+        }) {
+            return;
+        }
+        self.preview = Some(PreviewState {
+            path: path.clone(),
+            modified,
+            show_hidden,
+            data: None,
+        });
+        self.preview_scroll.set_offset(Point::default());
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let target = path.clone();
+            let data = executor
+                .spawn(async move { preview::load(&target, show_hidden) })
+                .await;
+            this.update(cx, |this, cx| {
+                // The cursor may have moved on while this was read.
+                if let Some(state) = this.preview.as_mut() {
+                    if state.path == path && state.modified == modified {
+                        state.data = Some(data);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_usage(&mut self, _: &ToggleUsage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.typing() {
+            return;
+        }
+        self.usage_on = !self.usage_on;
+        if self.usage_on {
+            // Largest first, so the red rows are on top.
+            self.listing.sort = SortKey::Size;
+            self.listing.ascending = false;
+            self.apply_usage_to_listing();
+            self.listing.refilter();
+            self.scan_sizes(cx);
+            self.note = Some("Disk usage on".into());
+        } else {
+            self.stop_usage_scans();
+            for entry in &mut self.listing.entries {
+                if entry.kind == Kind::Dir {
+                    entry.size = None;
+                }
+            }
+            self.listing.refilter();
+            self.note = Some("Disk usage off".into());
+        }
+        self.error = None;
+        self.reveal(cx);
+    }
+
+    /// Fill folder sizes from the cache.
+    fn apply_usage(&self, entries: &mut [model::Entry]) {
+        if !self.usage_on {
+            return;
+        }
+        for entry in entries.iter_mut().filter(|entry| entry.kind == Kind::Dir) {
+            if let Some(Measure::Bytes(bytes)) = self.usage_cache.get(&entry.path) {
+                entry.size = Some(*bytes);
+            }
+        }
+    }
+
+    fn apply_usage_to_listing(&mut self) {
+        let mut entries = std::mem::take(&mut self.listing.entries);
+        self.apply_usage(&mut entries);
+        self.listing.entries = entries;
+    }
+
+    /// Stop the walks in flight. Sizes already measured stay cached.
+    fn stop_usage_scans(&mut self) {
+        self.usage_cancel.store(true, Ordering::Relaxed);
+        self.usage_cancel = Arc::new(AtomicBool::new(false));
+        self.usage_pending.clear();
+    }
+
+    /// Forget every measured size, for after a refresh or a file operation.
+    fn reset_usage(&mut self) {
+        self.stop_usage_scans();
+        self.usage_cache.clear();
+    }
+
+    /// Measure the folders of the current listing that have no size yet. A few
+    /// workers take them one by one, so directory reads still get a thread.
+    fn scan_sizes(&mut self, cx: &mut Context<Self>) {
+        if !self.usage_on {
+            return;
+        }
+        let todo: Vec<PathBuf> = self
+            .listing
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == Kind::Dir)
+            .filter(|entry| !self.usage_cache.contains_key(&entry.path))
+            .filter(|entry| !self.usage_pending.contains(&entry.path))
+            .map(|entry| entry.path.clone())
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        self.usage_pending.extend(todo.iter().cloned());
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get() / 2)
+            .unwrap_or(1)
+            .clamp(1, 4);
+        let mut chunks: Vec<Vec<PathBuf>> = vec![Vec::new(); workers];
+        for (ix, dir) in todo.into_iter().enumerate() {
+            chunks[ix % workers].push(dir);
+        }
+        for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
+            let cancel = self.usage_cancel.clone();
+            cx.spawn(async move |this, cx| {
+                for dir in chunk {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let executor = cx.background_executor().clone();
+                    let target = dir.clone();
+                    let flag = cancel.clone();
+                    let measure = executor
+                        .spawn(async move { usage::tree_size(&target, &flag) })
+                        .await;
+                    let alive = this.update(cx, |this, cx| {
+                        if cancel.load(Ordering::Relaxed) || measure == Measure::Cancelled {
+                            return;
+                        }
+                        this.usage_pending.remove(&dir);
+                        this.usage_cache.insert(dir.clone(), measure);
+                        if let Measure::Bytes(bytes) = measure {
+                            if let Some(entry) = this
+                                .listing
+                                .entries
+                                .iter_mut()
+                                .find(|entry| entry.path == dir)
+                            {
+                                entry.size = Some(bytes);
+                                if this.listing.sort == SortKey::Size {
+                                    this.listing.refilter();
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// The largest size among the visible rows, which is what red means.
+    fn usage_max(&self) -> u64 {
+        self.listing
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                model::Row::Item(index) => self.listing.entries.get(*index)?.size,
+                model::Row::Parent => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     fn show_properties(&mut self, _: &ShowProperties, window: &mut Window, cx: &mut Context<Self>) {
         if self.typing() {
             return;
@@ -1888,6 +2217,7 @@ impl Browser {
         if self.prompt.is_some() {
             self.close_prompt(true, window);
         }
+        self.stop_usage_scans();
         self.swap_tab(self.active_tab);
         self.active_tab = ix;
         self.swap_tab(ix);
@@ -2004,8 +2334,25 @@ impl Browser {
 }
 
 impl Render for Browser {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ate_key = false;
+        // The pane takes about 40% of the space beside the sidebar, and only
+        // when the file list keeps enough room for its names.
+        // A width set by dragging wins, but the list always keeps LIST_MIN.
+        let viewport_w = window.viewport_size().width;
+        self.sidebar_w = self.sidebar_w.clamp(
+            px(SIDEBAR_MIN),
+            px(SIDEBAR_MAX).min((viewport_w - px(LIST_MIN)).max(px(SIDEBAR_MIN))),
+        );
+        let beside = (viewport_w - self.sidebar_w).max(px(0.));
+        let pane_w = self
+            .preview_w
+            .unwrap_or_else(|| (beside * 0.42).clamp(px(300.), px(720.)))
+            .min(beside - px(LIST_MIN));
+        let show_preview = self.preview_on && !self.help && pane_w >= px(PREVIEW_MIN);
+        if show_preview {
+            self.sync_preview(cx);
+        }
         let crumbs = format::crumbs(&self.cwd, &self.home);
         let menu = self.menu.clone();
         let mut root = div()
@@ -2069,7 +2416,9 @@ impl Render for Browser {
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::prev_tab))
-            .on_action(cx.listener(Self::show_properties));
+            .on_action(cx.listener(Self::show_properties))
+            .on_action(cx.listener(Self::toggle_usage))
+            .on_action(cx.listener(Self::toggle_preview));
         if self.tabs.len() > 1 {
             root = root.child(self.render_tabs(cx));
         }
@@ -2082,7 +2431,12 @@ impl Render for Browser {
                     .min_h(px(0.))
                     .overflow_hidden()
                     .child(self.render_sidebar(cx))
-                    .child(self.render_main(cx)),
+                    .child(self.divider(Divider::Sidebar, cx))
+                    .child(self.render_main(cx))
+                    .when(show_preview, |row| {
+                        row.child(self.divider(Divider::Preview, cx))
+                            .child(self.render_preview(pane_w, cx))
+                    }),
             )
             .child(self.render_prompt(cx))
             .child(self.render_status());
@@ -2091,6 +2445,9 @@ impl Render for Browser {
         }
         if self.properties.is_some() {
             root = root.child(self.properties_layer(cx));
+        }
+        if let Some(which) = self.divider_drag {
+            root = root.child(self.divider_overlay(which, viewport_w, cx));
         }
         root
     }
@@ -2298,6 +2655,7 @@ impl Browser {
                 ("place", index),
                 place.label.clone(),
                 place.path.clone(),
+                place.space,
                 cx,
             ));
         }
@@ -2305,7 +2663,7 @@ impl Browser {
         if !favorites.is_empty() {
             list = list.child(section_label("Favorites", c.dim));
             for (index, (label, path)) in favorites.into_iter().enumerate() {
-                list = list.child(self.place_row(("fav", index), label, path, cx));
+                list = list.child(self.place_row(("fav", index), label, path, None, cx));
             }
         }
         if !self.media.is_empty() {
@@ -2315,21 +2673,20 @@ impl Browser {
                     ("media", index),
                     place.label.clone(),
                     place.path.clone(),
+                    place.space,
                     cx,
                 ));
             }
         }
         div()
             .relative()
-            .w(px(196.))
+            .w(self.sidebar_w)
             .h_full()
             .min_h(px(0.))
             .flex()
             .flex_col()
             .overflow_hidden()
             .bg(rgb(c.panel))
-            .border_r_1()
-            .border_color(rgb(c.line))
             .child(list)
             .child(self.scrollbar(self.sidebar_scroll.clone(), ScrollBarId::Sidebar, cx))
     }
@@ -2386,6 +2743,7 @@ impl Browser {
         id: impl Into<gpui::ElementId>,
         label: String,
         path: PathBuf,
+        space: Option<fsops::DiskSpace>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let c = self.palette;
@@ -2431,7 +2789,342 @@ impl Browser {
             c.drop,
             cx,
         )
-        .child(label)
+        .child(match space {
+            None => div().child(label),
+            Some(space) => place_usage(label, space, c, active),
+        })
+    }
+
+    /// A line between panes. Drag it to resize; double-click puts the default back.
+    fn divider(&self, which: Divider, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.palette;
+        let active = self.divider_drag == Some(which);
+        div()
+            .id(match which {
+                Divider::Sidebar => "divider-sidebar",
+                Divider::Preview => "divider-preview",
+            })
+            .flex_shrink_0()
+            .w(px(5.))
+            .h_full()
+            .flex()
+            .justify_center()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .group("divider")
+            .child(
+                div()
+                    .w(px(if active { 3. } else { 1. }))
+                    .h_full()
+                    .bg(rgb(if active { c.accent } else { c.line }))
+                    .group_hover("divider", |style| style.w(px(3.)).bg(rgb(c.accent))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        match which {
+                            Divider::Sidebar => this.sidebar_w = px(SIDEBAR_W),
+                            Divider::Preview => this.preview_w = None,
+                        }
+                        this.divider_drag = None;
+                        this.save_layout();
+                    } else {
+                        this.divider_drag = Some(which);
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// Covers the window while a divider moves, so the mouse reaches nothing else.
+    fn divider_overlay(
+        &self,
+        which: Divider,
+        viewport_w: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("divider-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_mouse_move(
+                cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
+                    if !event.dragging() {
+                        // The button came up outside the window.
+                        this.divider_drag = None;
+                        this.save_layout();
+                        cx.notify();
+                        return;
+                    }
+                    let x = event.position.x;
+                    match which {
+                        Divider::Sidebar => {
+                            this.sidebar_w = x.clamp(px(SIDEBAR_MIN), px(SIDEBAR_MAX))
+                        }
+                        Divider::Preview => {
+                            let most =
+                                (viewport_w - this.sidebar_w - px(LIST_MIN)).max(px(PREVIEW_MIN));
+                            this.preview_w = Some((viewport_w - x).clamp(px(PREVIEW_MIN), most));
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    this.divider_drag = None;
+                    this.save_layout();
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn read_layout(&mut self) {
+        let Ok(text) = std::fs::read_to_string(&self.layout_file) else {
+            return;
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let Ok(value) = value.trim().parse::<f32>() else {
+                continue;
+            };
+            match key.trim() {
+                "sidebar" => self.sidebar_w = px(value.clamp(SIDEBAR_MIN, SIDEBAR_MAX)),
+                "preview" => self.preview_w = Some(px(value.max(PREVIEW_MIN))),
+                _ => {}
+            }
+        }
+    }
+
+    fn save_layout(&mut self) {
+        let mut text = format!("sidebar={}\n", f32::from(self.sidebar_w).round());
+        if let Some(width) = self.preview_w {
+            text.push_str(&format!("preview={}\n", f32::from(width).round()));
+        }
+        let saved = std::fs::create_dir_all(fsops::config_dir())
+            .and_then(|()| std::fs::write(&self.layout_file, text));
+        if let Err(err) = saved {
+            self.error = Some(format!("Saving layout: {err}"));
+        }
+    }
+
+    fn render_preview(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.palette;
+        let pane = div()
+            .relative()
+            .w(width)
+            .flex_shrink_0()
+            .h_full()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(c.panel));
+        let Some(state) = self.preview.as_ref() else {
+            return pane;
+        };
+        let info = self
+            .listing
+            .cursor_info()
+            .filter(|info| info.path == state.path);
+        let name = info
+            .as_ref()
+            .map(|info| info.name.to_string())
+            .unwrap_or_else(|| state.path.display().to_string());
+        let size = info.as_ref().and_then(|info| info.size);
+        let mut facts: Vec<String> = Vec::new();
+        match &state.data {
+            None => facts.push("Reading…".into()),
+            Some(Preview::Text { lines, truncated }) => {
+                facts.push("Text".into());
+                facts.push(format!(
+                    "{}{} {}",
+                    if *truncated { "first " } else { "" },
+                    lines.len(),
+                    if lines.len() == 1 { "line" } else { "lines" }
+                ));
+            }
+            Some(Preview::Image) => facts.push(
+                state
+                    .path
+                    .extension()
+                    .map(|ext| format!("{} image", ext.to_string_lossy().to_uppercase()))
+                    .unwrap_or_else(|| "Image".into()),
+            ),
+            Some(Preview::Folder {
+                dirs,
+                files,
+                hidden,
+                ..
+            }) => {
+                facts.push(format!(
+                    "{dirs} {}, {files} {}",
+                    if *dirs == 1 { "folder" } else { "folders" },
+                    if *files == 1 { "file" } else { "files" },
+                ));
+                if *hidden > 0 {
+                    facts.push(format!("{hidden} hidden"));
+                }
+            }
+            Some(Preview::Binary) => {
+                facts.push(openers::mime_type(&state.path).unwrap_or_else(|| "No preview".into()))
+            }
+            Some(Preview::Error(_)) => facts.push("Cannot read".into()),
+        }
+        if let Some(size) = size {
+            facts.push(format::format_size(size));
+        }
+        if let Some(modified) = state.modified {
+            facts.push(format::format_mtime(modified));
+        }
+        let header = div()
+            .flex_shrink_0()
+            .px(px(14.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(rgb(c.line))
+            .child(
+                div()
+                    .text_color(rgb(c.accent))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(name),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(c.muted))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(facts.join("  ·  ")),
+            );
+        let body = div()
+            .id("preview")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.preview_scroll);
+        let body =
+            match &state.data {
+                None => body,
+                Some(Preview::Text { lines, truncated }) => {
+                    let digits = lines.len().max(1).to_string().len();
+                    let mut text = div()
+                        .py(px(8.))
+                        .font_family(preview::mono_font())
+                        .text_size(px(12.));
+                    for (ix, line) in lines.iter().enumerate() {
+                        text = text.child(
+                            div()
+                                .flex()
+                                .gap(px(12.))
+                                .px(px(10.))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(rgb(c.dim))
+                                        .child(format!("{:>digits$}", ix + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .text_color(rgb(c.text))
+                                        .child(if line.is_empty() {
+                                            " ".into()
+                                        } else {
+                                            line.clone()
+                                        }),
+                                ),
+                        );
+                    }
+                    if lines.is_empty() {
+                        text = text
+                            .child(div().px(px(10.)).text_color(rgb(c.dim)).child("Empty file"));
+                    }
+                    if *truncated {
+                        text = text.child(
+                            div()
+                                .px(px(10.))
+                                .pt(px(8.))
+                                .text_color(rgb(c.dim))
+                                .child("… the rest is not shown. Enter opens the file."),
+                        );
+                    }
+                    body.child(text)
+                }
+                Some(Preview::Image) => body.child(
+                    div().size_full().p(px(12.)).child(
+                        gpui::img(state.path.clone())
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::ScaleDown),
+                    ),
+                ),
+                Some(Preview::Folder { names, .. }) => {
+                    let mut list = div().py(px(6.)).text_size(px(13.));
+                    for (name, is_dir) in names {
+                        list = list.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(14.))
+                                .py(px(2.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(rgb(if *is_dir { c.accent } else { c.text }))
+                                .child(kind_dot(
+                                    if *is_dir { Kind::Dir } else { Kind::File },
+                                    false,
+                                    c,
+                                ))
+                                .child(name.clone()),
+                        );
+                    }
+                    if names.is_empty() {
+                        list = list.child(
+                            div()
+                                .px(px(14.))
+                                .text_color(rgb(c.dim))
+                                .child("Empty folder"),
+                        );
+                    }
+                    body.child(list)
+                }
+                Some(Preview::Binary) => body.child(div().p(px(14.)).text_color(rgb(c.dim)).child(
+                    "No preview for this kind of file. Enter opens it, i shows properties.",
+                )),
+                Some(Preview::Error(err)) => body.child(
+                    div()
+                        .p(px(14.))
+                        .text_color(rgb(c.danger))
+                        .child(err.clone()),
+                ),
+            };
+        pane.child(header).child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(body)
+                .child(self.scrollbar(self.preview_scroll.clone(), ScrollBarId::Preview, cx)),
+        )
     }
 
     fn render_main(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2445,7 +3138,7 @@ impl Browser {
             .track_focus(&self.focus)
             .child(self.render_header(cx))
             .child(if self.help {
-                self.render_help()
+                self.render_help(cx)
             } else {
                 self.render_rows(cx)
             })
@@ -2538,6 +3231,7 @@ impl Browser {
         let list_drop = self.palette.drop;
         let list_scroll = self.scroll.0.borrow().base_handle.clone();
         let scrollbar = self.scrollbar(list_scroll, ScrollBarId::List, cx);
+        let usage_max = if self.usage_on { self.usage_max() } else { 0 };
         div()
             .relative()
             .flex_1()
@@ -2547,7 +3241,7 @@ impl Browser {
                     uniform_list(
                         "rows",
                         count,
-                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                             let mut items = Vec::new();
                             for ix in range {
                                 let Some(info) = this.listing.info(ix) else {
@@ -2572,11 +3266,34 @@ impl Browser {
                                         Kind::Other => c.muted,
                                     }
                                 };
-                                let size_text = if is_parent || size.is_none() {
+                                let measuring = this.usage_on
+                                    && kind == Kind::Dir
+                                    && size.is_none()
+                                    && this.usage_pending.contains(&path);
+                                let size_text = if measuring {
+                                    "…".into()
+                                } else if is_parent || size.is_none() {
                                     "-".into()
                                 } else {
                                     format::format_size(size.unwrap_or(0))
                                 };
+                                // Disk usage: tint by share of the largest row.
+                                let heat = match size {
+                                    Some(bytes) if usage_max > 0 && !is_parent => {
+                                        Some(usage::heat_color(usage::heat(bytes, usage_max)))
+                                    }
+                                    _ => None,
+                                };
+                                let row_bg = match heat {
+                                    Some(color) if !selected => usage::mix(c.bg, color, 0.26),
+                                    _ if selected => c.select,
+                                    _ => c.bg,
+                                };
+                                let hover_bg = match heat {
+                                    Some(color) => usage::mix(c.elevated, color, 0.34),
+                                    None => c.elevated,
+                                };
+                                let size_color = heat.unwrap_or(c.muted);
                                 let time_text = modified
                                     .map(format::format_mtime)
                                     .unwrap_or_else(|| "-".into());
@@ -2593,13 +3310,13 @@ impl Browser {
                                     .h(px(ROW_H))
                                     .px(px(8.))
                                     .gap(px(8.))
-                                    .bg(rgb(if selected { c.select } else { c.bg }))
+                                    .bg(rgb(row_bg))
                                     .cursor_pointer()
-                                    .hover(|style| {
+                                    .hover(move |style| {
                                         if selected {
                                             style
                                         } else {
-                                            style.bg(rgb(c.elevated))
+                                            style.bg(rgb(hover_bg))
                                         }
                                     })
                                     .on_mouse_down(
@@ -2686,7 +3403,7 @@ impl Browser {
                                             .flex_shrink_0()
                                             .flex()
                                             .justify_end()
-                                            .text_color(rgb(c.muted))
+                                            .text_color(rgb(size_color))
                                             .child(size_text),
                                     )
                                     .child(
@@ -2718,16 +3435,17 @@ impl Browser {
             .child(scrollbar)
     }
 
-    fn render_help(&self) -> gpui::Div {
+    fn render_help(&self, cx: &mut Context<Self>) -> gpui::Div {
         let c = self.palette;
+        // Block with a scrollport, like the sidebar: a column would squeeze
+        // the lines together when the window is short.
         let mut list = div()
-            .flex_1()
-            .flex()
-            .flex_col()
+            .id("help")
+            .size_full()
             .px(px(20.))
             .py(px(12.))
-            .gap(px(4.))
-            .overflow_hidden()
+            .overflow_y_scroll()
+            .track_scroll(&self.help_scroll)
             .child(
                 div()
                     .text_color(rgb(c.accent))
@@ -2738,12 +3456,24 @@ impl Browser {
             list = list.child(
                 div()
                     .flex()
+                    .py(px(2.))
                     .gap(px(16.))
                     .child(div().w(px(220.)).text_color(rgb(c.text)).child(*keys))
                     .child(div().text_color(rgb(c.muted)).child(*action)),
             );
         }
-        list
+        list = list.child(
+            div()
+                .pt(px(10.))
+                .text_color(rgb(c.dim))
+                .child("j  k  PgUp  PgDn or the wheel scroll this page.  ?  or Esc closes it."),
+        );
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .child(list)
+            .child(self.scrollbar(self.help_scroll.clone(), ScrollBarId::Help, cx))
     }
 
     fn render_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2820,6 +3550,35 @@ impl Browser {
         }
         if !self.marks.is_empty() {
             parts.push(format!("{} marked", self.marks.len()));
+        }
+        if self.usage_on {
+            if self.usage_pending.is_empty() {
+                let total: u64 = self
+                    .listing
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.size)
+                    .sum();
+                let hidden: u64 = self
+                    .listing
+                    .entries
+                    .iter()
+                    .filter(|entry| model::is_hidden_name(&entry.name))
+                    .filter_map(|entry| entry.size)
+                    .sum();
+                if hidden > 0 && !self.listing.show_hidden {
+                    // The total counts hidden items, so say how much of it is out of view.
+                    parts.push(format!(
+                        "{} here, {} hidden",
+                        format::format_size(total),
+                        format::format_size(hidden)
+                    ));
+                } else {
+                    parts.push(format!("{} here", format::format_size(total)));
+                }
+            } else {
+                parts.push(format!("sizing {} folders…", self.usage_pending.len()));
+            }
         }
         if let Some(free) = self.free {
             parts.push(format!("{} free", format::format_size(free)));
@@ -3029,14 +3788,24 @@ impl Browser {
             move |this, _window, cx| this.flip_hidden(cx),
         ));
         if is_dir || is_file {
+            let copy_path = menu.listed.clone();
             let props_path = menu.listed.clone();
-            panel = panel.child(menu_rule(c.line)).child(menu_action(
-                "context-menu-properties",
-                "Properties  ·  i".to_string(),
-                c.select,
-                cx,
-                move |this, window, cx| this.open_properties(props_path.clone(), window, cx),
-            ));
+            panel = panel
+                .child(menu_rule(c.line))
+                .child(menu_action(
+                    "context-menu-copy-path",
+                    "Copy path  ·  Y".to_string(),
+                    c.select,
+                    cx,
+                    move |this, _window, cx| this.copy_path_of(&copy_path, cx),
+                ))
+                .child(menu_action(
+                    "context-menu-properties",
+                    "Properties  ·  i".to_string(),
+                    c.select,
+                    cx,
+                    move |this, window, cx| this.open_properties(props_path.clone(), window, cx),
+                ));
         }
         anchored()
             .position(menu.position)
@@ -3453,6 +4222,58 @@ where
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(rgb(external_color)));
     }
     element
+}
+
+/// A drive in the sidebar: its name and how full it is, then a bar that runs
+/// from green when empty to red when full.
+fn place_usage(label: String, space: fsops::DiskSpace, c: Palette, active: bool) -> gpui::Div {
+    let fraction = space.fraction().clamp(0.0, 1.0);
+    let color = usage::heat_color(fraction);
+    let detail = rgb(if active { c.text } else { c.muted });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(detail)
+                        .child(format!("{:.0}%", fraction * 100.0)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded(px(2.))
+                .bg(rgb(c.line))
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(fraction))
+                        .rounded(px(2.))
+                        .bg(rgb(color)),
+                ),
+        )
+        .child(div().text_size(px(11.)).text_color(detail).child(format!(
+            "{} free of {}",
+            format::format_size(space.avail),
+            format::format_size(space.used + space.avail)
+        )))
 }
 
 fn section_label(text: &'static str, dim: u32) -> gpui::Div {
