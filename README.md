@@ -76,11 +76,20 @@ Places on the left include Home, the usual XDG folders that exist, `/`, and each
 
 **MEGA** under Cloud in the sidebar opens your MEGA Cloud Drive. The first time, BeeFile asks for your email, your password (shown as dots), and a 2FA code if the account uses one. It keeps only the session, in your desktop keyring (`secret-tool`, service `mega`), never the password. Later starts resume that session.
 
-After connecting, BeeFile reads the whole file list once (about 13 s for 64,000 items) and then follows MEGA's change feed, so renames and new files made elsewhere show up. Browsing, sorting, filtering, disk usage (`u`, sizes come from the list) and the preview pane all work on MEGA. Enter on a file downloads it to `~/.cache/beefile/mega` and opens it. Text and images up to 16 MB are previewed the same way.
+The first connection reads the whole file list (about 13 s for 64,000 items). BeeFile then keeps it in `~/.local/state/beefile/mega-tree.bin`, encrypted with a key kept in the keyring, so later starts show MEGA at once and catch up through MEGA's change feed. Renames and new files made elsewhere show up while BeeFile runs. Logging out deletes the cache and its key.
 
-To copy from MEGA, mark files or folders, press `y`, go to a local folder and press `p`, or drag them onto a local folder. Names already taken there are skipped. This version only reads MEGA: uploading, renaming, moving and deleting on MEGA come later. Right-click MEGA in the sidebar to read the file list again, or to disconnect and log out.
+MEGA folders work like local ones:
 
-`vendor/mega` is the `mega` crate 0.8.0 with three changes: it answers MEGA's proof-of-work check (HTTP 402 with `X-Hashcash`, ported from the official MEGA SDK), `Node` is `Clone`, and the client can wait for the change feed and end a session without exclusive access. `tools/mega-probe` is the test tool used to choose the crate.
+- Browse, sort, filter, tabs, disk usage (`u`, instant, sizes come from the list) and the preview pane. Text and images up to 16 MB are downloaded to `~/.cache/beefile/mega` to preview.
+- Enter on a file downloads it to the cache and opens it.
+- `y` / `x` then `p`, or drag and drop, copy and move between MEGA and local folders in both directions, and within MEGA. Downloads run four files at a time. Moving across ends with the originals in MEGA's Rubbish Bin or the desktop Trash, never deleted outright. Names already taken at the destination are skipped.
+- `n` / `N` make a file or folder, `r` renames, `d` moves to MEGA's Rubbish Bin, `D` deletes for good, `i` shows properties with the folder total.
+- Dragging MEGA files into another app hands over the cached copies. Files not cached yet are downloaded first; drag again once that is done.
+- The status bar shows transfers as they run: files, bytes and speed.
+
+Right-click a MEGA item for these actions, or MEGA in the sidebar to read the file list again, or to disconnect and log out.
+
+`vendor/mega` is the `mega` crate 0.8.0 with three changes: it answers MEGA's proof-of-work check (HTTP 402 with `X-Hashcash`, ported from the official MEGA SDK), `Node` is `Clone`, the client can wait for the change feed and end a session without exclusive access, uploads and new folders can target a parent by handle and return the new handle, and `Node`/`Nodes` are serializable for the tree cache. `tools/mega-probe` is the test tool used to choose the crate.
 
 ## Preview
 

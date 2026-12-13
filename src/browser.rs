@@ -988,6 +988,7 @@ impl Browser {
         self.note = Some(label.into());
         self.error = None;
         cx.notify();
+        self.watch_progress(cx);
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let result = executor.spawn(async move { work() }).await;
@@ -1000,13 +1001,20 @@ impl Browser {
                         if clear_cut {
                             this.clipboard = None;
                         }
-                        this.marks
-                            .retain(|path| std::fs::symlink_metadata(path).is_ok());
+                        let mega = Arc::clone(&this.mega);
+                        let exists = |path: &PathBuf| {
+                            if cloud::is_remote(path) {
+                                mega.stat(path).is_some()
+                            } else {
+                                std::fs::symlink_metadata(path).is_ok()
+                            }
+                        };
+                        this.marks.retain(|path| exists(path));
                         let clipboard_empty = this.clipboard.as_mut().is_some_and(|clip| {
                             let paths = match clip {
                                 Clip::Copy(paths) | Clip::Cut(paths) => paths,
                             };
-                            paths.retain(|path| std::fs::symlink_metadata(path).is_ok());
+                            paths.retain(|path| exists(path));
                             paths.is_empty()
                         });
                         if clipboard_empty {
@@ -1105,6 +1113,16 @@ impl Browser {
                     return;
                 }
                 self.marks.remove(&from);
+                if cloud::is_remote(&from) {
+                    let mega = Arc::clone(&self.mega);
+                    let name = prompt.text.clone();
+                    self.pending_select = Some(name.clone());
+                    self.spawn_work(cx, "Renaming on MEGA…", false, move || {
+                        mega.rename(&from, &name)?;
+                        Ok(format!("Renamed to {name}"))
+                    });
+                    return;
+                }
                 let favorites_file = self.favorites_file.clone();
                 self.spawn_work(cx, "Renaming…", false, move || {
                     fsops::rename(&from, &dest)?;
@@ -1121,7 +1139,16 @@ impl Browser {
                 let path = self.cwd.join(&prompt.text);
                 let name = prompt.text.clone();
                 self.close_prompt(false, window);
-                self.pending_select = Some(name);
+                self.pending_select = Some(name.clone());
+                if cloud::is_remote(&self.cwd) {
+                    let mega = Arc::clone(&self.mega);
+                    let dir = self.cwd.clone();
+                    self.spawn_work(cx, "Creating on MEGA…", false, move || {
+                        mega.create_file(&dir, &name)?;
+                        Ok("Created file on MEGA".into())
+                    });
+                    return;
+                }
                 self.spawn_work(cx, "Creating…", false, move || {
                     fsops::create_file(&path)?;
                     Ok("Created file".into())
@@ -1136,7 +1163,16 @@ impl Browser {
                 let path = self.cwd.join(&prompt.text);
                 let name = prompt.text.clone();
                 self.close_prompt(false, window);
-                self.pending_select = Some(name);
+                self.pending_select = Some(name.clone());
+                if cloud::is_remote(&self.cwd) {
+                    let mega = Arc::clone(&self.mega);
+                    let dir = self.cwd.clone();
+                    self.spawn_work(cx, "Creating on MEGA…", false, move || {
+                        mega.create_folder(&dir, &name)?;
+                        Ok("Created folder on MEGA".into())
+                    });
+                    return;
+                }
                 self.spawn_work(cx, "Creating…", false, move || {
                     fsops::create_dir(&path)?;
                     Ok("Created folder".into())
@@ -1147,6 +1183,13 @@ impl Browser {
                 self.close_prompt(false, window);
                 for path in &paths {
                     self.marks.remove(path);
+                }
+                if paths.iter().any(|path| cloud::is_remote(path)) {
+                    let mega = Arc::clone(&self.mega);
+                    self.spawn_work(cx, "Moving to MEGA's Rubbish Bin…", false, move || {
+                        mega.trash(&paths)
+                    });
+                    return;
                 }
                 self.spawn_work(cx, "Trashing…", false, move || {
                     for path in &paths {
@@ -1160,6 +1203,11 @@ impl Browser {
                 self.close_prompt(false, window);
                 for path in &paths {
                     self.marks.remove(path);
+                }
+                if paths.iter().any(|path| cloud::is_remote(path)) {
+                    let mega = Arc::clone(&self.mega);
+                    self.spawn_work(cx, "Deleting from MEGA…", false, move || mega.delete(&paths));
+                    return;
                 }
                 self.spawn_work(cx, "Deleting…", false, move || {
                     for path in &paths {
@@ -1490,10 +1538,6 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if cloud::is_remote(&self.cwd) {
-            self.refuse_mega_write(cx);
-            return;
-        }
         let Some(paths) = self.require_paths(cx) else {
             return;
         };
@@ -1518,17 +1562,8 @@ impl Browser {
         let sources = match clip {
             Clip::Copy(paths) | Clip::Cut(paths) => paths,
         };
-        if cloud::is_remote(&dest) {
-            self.refuse_mega_write(cx);
-            return;
-        }
-        if sources.iter().any(|path| cloud::is_remote(path)) {
-            if cut {
-                self.error = Some("Moving off MEGA is not supported yet. Copy with y instead.".into());
-                cx.notify();
-                return;
-            }
-            self.download_from_mega(sources, dest, cx);
+        if cloud::is_remote(&dest) || sources.iter().any(|path| cloud::is_remote(path)) {
+            self.transfer_mega(sources, dest, !cut, cut, cx);
             return;
         }
         self.spawn_work(cx, "Pasting…", cut, move || {
@@ -1568,13 +1603,11 @@ impl Browser {
         copy: bool,
         cx: &mut Context<Self>,
     ) {
-        if cloud::is_remote(&dest) {
-            self.refuse_mega_write(cx);
-            return;
-        }
-        if paths.iter().any(|path| cloud::is_remote(path)) {
-            // From MEGA, a drop always copies.
-            self.download_from_mega(paths, dest, cx);
+        if cloud::is_remote(&dest) || paths.iter().any(|path| cloud::is_remote(path)) {
+            if !copy && paths.iter().all(|path| path.parent() == Some(dest.as_path())) {
+                return;
+            }
+            self.transfer_mega(paths, dest, copy, false, cx);
             return;
         }
         if !copy
@@ -1610,9 +1643,17 @@ impl Browser {
         if !near_edge {
             return;
         }
-        let paths = event.drag(cx).paths.clone();
+        let mut paths = event.drag(cx).paths.clone();
         if paths.iter().any(|path| cloud::is_remote(path)) {
-            return;
+            // Other apps need real files: hand over the downloaded copies,
+            // or fetch them now so the next drag can.
+            match self.mega_drag_files(&paths, cx) {
+                Some(local) => paths = local,
+                None => {
+                    cx.stop_active_drag(window);
+                    return;
+                }
+            }
         }
         if cx.start_file_drag(&paths) {
             cx.stop_active_drag(window);
@@ -1644,10 +1685,6 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if cloud::is_remote(&self.cwd) {
-            self.refuse_mega_write(cx);
-            return;
-        }
         let Some(paths) = self.require_paths(cx) else {
             return;
         };
@@ -1663,10 +1700,6 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if cloud::is_remote(&self.cwd) {
-            self.refuse_mega_write(cx);
-            return;
-        }
         let Some(paths) = self.require_paths(cx) else {
             return;
         };
@@ -1675,10 +1708,6 @@ impl Browser {
 
     fn rename_action(&mut self, _: &RenameAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.typing() {
-            return;
-        }
-        if cloud::is_remote(&self.cwd) {
-            self.refuse_mega_write(cx);
             return;
         }
         if self.listing.cursor_is_parent() {
@@ -1699,19 +1728,11 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if cloud::is_remote(&self.cwd) {
-            self.refuse_mega_write(cx);
-            return;
-        }
         self.open_prompt(PromptKind::NewFile, String::new(), 0, window, cx);
     }
 
     fn new_dir(&mut self, _: &NewDir, window: &mut Window, cx: &mut Context<Self>) {
         if self.typing() {
-            return;
-        }
-        if cloud::is_remote(&self.cwd) {
-            self.refuse_mega_write(cx);
             return;
         }
         self.open_prompt(PromptKind::NewDir, String::new(), 0, window, cx);
@@ -2382,13 +2403,127 @@ impl Browser {
         cx.notify();
     }
 
-    fn refuse_mega_write(&mut self, cx: &mut Context<Self>) {
-        self.error = Some(
-            "MEGA is read-only in this version: copy from it with y and p, or drag to a local folder"
-                .into(),
-        );
-        self.note = None;
-        cx.notify();
+    /// Shows the running MEGA transfer in the status bar until it ends.
+    fn watch_progress(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            let mut seen = false;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(400))
+                    .await;
+                let go_on = this.update(cx, |this, cx| match this.mega.progress_text() {
+                    Some(text) => {
+                        seen = true;
+                        if this.error.is_none() {
+                            this.note = Some(text);
+                            cx.notify();
+                        }
+                        true
+                    }
+                    // Wait a little for a transfer to start; stop once it ended.
+                    None => !seen && started.elapsed().as_secs() < 3,
+                });
+                if !matches!(go_on, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Copy or move between MEGA and local folders, or within MEGA.
+    /// `trash_sources`: after copying, move the sources to the (MEGA or
+    /// desktop) trash, which is how a cut across the two ends.
+    fn transfer_mega(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        copy: bool,
+        clear_cut: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let remote_sources = sources.iter().filter(|path| cloud::is_remote(path)).count();
+        if remote_sources != 0 && remote_sources != sources.len() {
+            self.error = Some("Paste MEGA items and local items separately".into());
+            cx.notify();
+            return;
+        }
+        let from_mega = remote_sources != 0;
+        let to_mega = cloud::is_remote(&dest);
+        let mega = Arc::clone(&self.mega);
+        match (from_mega, to_mega) {
+            (true, true) if copy => self.spawn_work(cx, "Copying on MEGA…", clear_cut, move || {
+                mega.copy_within(&sources, &dest)
+            }),
+            (true, true) => self.spawn_work(cx, "Moving on MEGA…", clear_cut, move || {
+                mega.move_into(&sources, &dest)
+            }),
+            (true, false) => self.spawn_work(cx, "Downloading from MEGA…", clear_cut, move || {
+                let message = mega.download_into(&sources, &dest)?;
+                if copy {
+                    return Ok(message);
+                }
+                let gone: Vec<PathBuf> = sources
+                    .iter()
+                    .filter(|path| {
+                        path.file_name()
+                            .is_some_and(|name| dest.join(name).exists())
+                    })
+                    .cloned()
+                    .collect();
+                if !gone.is_empty() {
+                    mega.trash(&gone)?;
+                }
+                Ok(format!("{message}, originals moved to MEGA's Rubbish Bin"))
+            }),
+            (false, true) => self.spawn_work(cx, "Uploading to MEGA…", clear_cut, move || {
+                let message = mega.upload_into(&sources, &dest)?;
+                if copy {
+                    return Ok(message);
+                }
+                for path in &sources {
+                    let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+                    if name.is_some_and(|name| mega.stat(&dest.join(name)).is_some()) {
+                        fsops::trash(path)?;
+                    }
+                }
+                Ok(format!("{message}, originals moved to the Trash"))
+            }),
+            (false, false) => unreachable!("transfer_mega without MEGA"),
+        }
+    }
+
+    /// Local copies of MEGA files for a drag into another app. None, after
+    /// starting the downloads, when some are not in the cache yet.
+    fn mega_drag_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> Option<Vec<PathBuf>> {
+        let mut local = Vec::new();
+        let mut missing = Vec::new();
+        for path in paths {
+            let item = self.mega.stat(path)?;
+            if item.is_dir {
+                self.error = Some("Folders on MEGA can be dragged onto BeeFile folders only".into());
+                cx.notify();
+                return None;
+            }
+            let cache = cloud::cache_path(path);
+            if std::fs::metadata(&cache).map(|meta| meta.len()).ok() == Some(item.size) {
+                local.push(cache);
+            } else {
+                missing.push(path.clone());
+            }
+        }
+        if missing.is_empty() {
+            return Some(local);
+        }
+        let mega = Arc::clone(&self.mega);
+        self.spawn_work(cx, "Downloading for the drag…", false, move || {
+            for path in &missing {
+                mega.download_file(path, &cloud::cache_path(path))?;
+            }
+            Ok("Downloaded. Drag again to drop into the other app.".into())
+        });
+        None
     }
 
     /// Download a MEGA file into the cache and open it from there.
@@ -2413,6 +2548,7 @@ impl Browser {
         ));
         self.error = None;
         cx.notify();
+        self.watch_progress(cx);
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let target = local.clone();
@@ -2445,19 +2581,6 @@ impl Browser {
             self.error = Some(err);
         }
         cx.notify();
-    }
-
-    /// Copy MEGA files and folders into a local folder.
-    fn download_from_mega(&mut self, sources: Vec<PathBuf>, dest: PathBuf, cx: &mut Context<Self>) {
-        if sources.iter().any(|path| !cloud::is_remote(path)) {
-            self.error = Some("Paste MEGA items and local items separately".into());
-            cx.notify();
-            return;
-        }
-        let mega = Arc::clone(&self.mega);
-        self.spawn_work(cx, "Downloading from MEGA…", false, move || {
-            mega.download_into(&sources, &dest)
-        });
     }
 
     /// The preview for a MEGA path: a folder from the tree, a small file
@@ -2500,6 +2623,10 @@ impl Browser {
         if let Some(item) = item.filter(|item| !cloud::is_root(&item.path)) {
             let copy_path = path.to_path_buf();
             let open_path = path.to_path_buf();
+            let cut_path = path.to_path_buf();
+            let rename_path = path.to_path_buf();
+            let trash_path = path.to_path_buf();
+            let props_path = path.to_path_buf();
             panel = panel
                 .child(menu_action(
                     "mega-open",
@@ -2521,7 +2648,7 @@ impl Browser {
                 ))
                 .child(menu_action(
                     "mega-copy",
-                    "Copy, then paste in a local folder  ·  y".to_string(),
+                    "Copy  ·  y".to_string(),
                     c.select,
                     cx,
                     move |this, _window, cx| {
@@ -2533,14 +2660,72 @@ impl Browser {
                         };
                         let count = paths.len();
                         this.clipboard = Some(Clip::Copy(paths));
-                        this.note = Some(format!("Copied {count} from MEGA. Paste with p in a local folder."));
+                        this.note = Some(format!("Copied {count} from MEGA. Paste with p."));
                         this.error = None;
                         cx.notify();
                     },
                 ))
+                .child(menu_action(
+                    "mega-cut",
+                    "Cut  ·  x".to_string(),
+                    c.select,
+                    cx,
+                    move |this, _window, cx| {
+                        this.menu = None;
+                        let paths = this.mega_menu_paths(&cut_path);
+                        let count = paths.len();
+                        this.clipboard = Some(Clip::Cut(paths));
+                        this.note = Some(format!("Cut {count}"));
+                        this.error = None;
+                        cx.notify();
+                    },
+                ))
+                .child(menu_action(
+                    "mega-rename",
+                    "Rename  ·  r".to_string(),
+                    c.select,
+                    cx,
+                    move |this, window, cx| {
+                        this.menu = None;
+                        let name = rename_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let cursor = model::extension_cursor(&name);
+                        let from = rename_path.clone();
+                        this.open_prompt(PromptKind::Rename { from }, name, cursor, window, cx);
+                    },
+                ))
+                .child(menu_action(
+                    "mega-trash",
+                    "Move to Rubbish Bin  ·  d".to_string(),
+                    c.select,
+                    cx,
+                    move |this, window, cx| {
+                        this.menu = None;
+                        let paths = this.mega_menu_paths(&trash_path);
+                        this.open_prompt(PromptKind::Trash { paths }, String::new(), 0, window, cx);
+                    },
+                ))
+                .child(menu_action(
+                    "mega-properties",
+                    "Properties  ·  i".to_string(),
+                    c.select,
+                    cx,
+                    move |this, window, cx| this.open_properties(props_path.clone(), window, cx),
+                ))
                 .child(menu_rule(c.line));
         }
         self.mega_account_items(panel, cx)
+    }
+
+    /// The marked items when the menu's item is one of them, else that item.
+    fn mega_menu_paths(&self, path: &Path) -> Vec<PathBuf> {
+        if self.marks.contains(path) {
+            self.action_owned()
+        } else {
+            vec![path.to_path_buf()]
+        }
     }
 
     fn mega_account_items(&self, panel: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -2590,11 +2775,6 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if cloud::is_remote(&self.cwd) {
-            self.error = Some("Properties are not available on MEGA yet".into());
-            cx.notify();
-            return;
-        }
         let Some(info) = self.listing.cursor_info() else {
             return;
         };
@@ -2604,6 +2784,19 @@ impl Browser {
 
     fn open_properties(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        if cloud::is_remote(&path) {
+            let Some(props) = self.mega.properties(&path) else {
+                self.error = Some(format!("Not on MEGA: {}", path.display()));
+                cx.notify();
+                return;
+            };
+            // Sizes come from the file list, so the folder total is instant.
+            let usage = if props.is_dir { self.mega.usage(&path) } else { None };
+            self.properties = Some(PropsDialog { props, usage });
+            self.props_focus.focus(window);
+            cx.notify();
+            return;
+        }
         let props = match props::inspect(&path, &self.home) {
             Ok(props) => props,
             Err(err) => {
@@ -4846,7 +5039,7 @@ fn mega_preview(mega: &Mega, path: &Path, show_hidden: bool) -> (Preview, Option
     let local = cloud::cache_path(path);
     let cached = std::fs::metadata(&local).map(|meta| meta.len()).ok() == Some(item.size);
     if !cached {
-        if let Err(err) = mega.download_file(path, &local) {
+        if let Err(err) = mega.download_quietly(path, &local) {
             return (Preview::Error(err), None);
         }
     }
@@ -4887,8 +5080,20 @@ fn kind_dot(kind: Kind, parent: bool, colors: Palette) -> gpui::Div {
 
 fn prompt_message(prompt: &PromptState) -> String {
     match &prompt.kind {
+        PromptKind::Trash { paths } if paths.iter().any(|path| cloud::is_remote(path)) => {
+            format!(
+                "{} to MEGA's Rubbish Bin?   y confirm   n cancel",
+                describe(paths, "Move")
+            )
+        }
         PromptKind::Trash { paths } => {
             format!("{}?   y confirm   n cancel", describe(paths, "Trash"))
+        }
+        PromptKind::Delete { paths } if paths.iter().any(|path| cloud::is_remote(path)) => {
+            format!(
+                "{} from MEGA for good?   y confirm   n cancel",
+                describe(paths, "Delete")
+            )
         }
         PromptKind::Delete { paths } => {
             format!("{}?   y confirm   n cancel", describe(paths, "Delete"))

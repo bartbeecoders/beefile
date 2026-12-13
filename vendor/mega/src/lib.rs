@@ -1265,6 +1265,21 @@ impl Client {
         reader: R,
         last_modified: LastModified,
     ) -> Result<()> {
+        self.upload_by_handle(&parent.handle, name, size, reader, last_modified)
+            .await
+            .map(|_| ())
+    }
+
+    /// Like `upload_node`, with the parent given by handle, returning the new
+    /// file's handle. (BeeFile addition.)
+    pub async fn upload_by_handle<R: AsyncRead>(
+        &self,
+        parent_handle: &str,
+        name: &str,
+        size: u64,
+        reader: R,
+        last_modified: LastModified,
+    ) -> Result<String> {
         let session = self
             .state
             .session
@@ -1404,7 +1419,7 @@ impl Client {
         let idempotence_id = utils::random_string(10);
 
         let request = Request::UploadComplete {
-            t: parent.handle.clone().into(),
+            t: parent_handle.to_string().into(),
             n: [attrs],
             i: idempotence_id,
         };
@@ -1412,16 +1427,14 @@ impl Client {
         let responses = self.send_requests(&[request]).await?;
 
         match responses.as_slice() {
-            [Response::UploadComplete(_)] => {}
-            [Response::Error(code)] => {
-                return Err(Error::from(*code));
-            }
-            _ => {
-                return Err(Error::InvalidResponseType);
-            }
-        };
-
-        Ok(())
+            [Response::UploadComplete(response)] => response
+                .f
+                .first()
+                .map(|node| node.handle.clone())
+                .ok_or(Error::InvalidResponseType),
+            [Response::Error(code)] => Err(Error::from(*code)),
+            _ => Err(Error::InvalidResponseType),
+        }
     }
 
     /// Downloads the node's attribute payload into the given writer, if it exists.
@@ -1632,6 +1645,14 @@ impl Client {
 
     /// Creates a new folder within MEGA.
     pub async fn create_folder(&self, parent: &Node, name: &str) -> Result<()> {
+        self.create_folder_by_handle(&parent.handle, name)
+            .await
+            .map(|_| ())
+    }
+
+    /// Like `create_folder`, with the parent given by handle, returning the
+    /// new folder's handle. (BeeFile addition.)
+    pub async fn create_folder_by_handle(&self, parent_handle: &str, name: &str) -> Result<String> {
         let session = self
             .state
             .session
@@ -1668,7 +1689,7 @@ impl Client {
         let idempotence_id = utils::random_string(10);
 
         let request = Request::UploadComplete {
-            t: parent.handle.clone().into(),
+            t: parent_handle.to_string().into(),
             n: [attrs],
             i: idempotence_id,
         };
@@ -1676,16 +1697,14 @@ impl Client {
         let responses = self.send_requests(&[request]).await?;
 
         match responses.as_slice() {
-            [Response::UploadComplete(_)] => {}
-            [Response::Error(code)] => {
-                return Err(Error::from(*code));
-            }
-            _ => {
-                return Err(Error::InvalidResponseType);
-            }
-        };
-
-        Ok(())
+            [Response::UploadComplete(response)] => response
+                .f
+                .first()
+                .map(|node| node.handle.clone())
+                .ok_or(Error::InvalidResponseType),
+            [Response::Error(code)] => Err(Error::from(*code)),
+            _ => Err(Error::InvalidResponseType),
+        }
     }
 
     /// Renames a node.
@@ -2406,8 +2425,9 @@ impl EventBatch {
 }
 
 /// Represents a node stored in MEGA (either a file or a folder).
-// BeeFile: Clone, so a transfer can hold its own copy instead of a lock on the tree.
-#[derive(Debug, Clone, PartialEq)]
+// BeeFile: Clone, so a transfer can hold its own copy instead of a lock on the
+// tree; Serialize/Deserialize, so the tree can be cached between runs.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Node {
     /// The name of the node.
     pub(crate) name: String,
@@ -2526,6 +2546,8 @@ impl Node {
 }
 
 /// Represents a collection of nodes from MEGA.
+// BeeFile: Serialize/Deserialize, so the tree can be cached between runs.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Nodes {
     /// The nodes from MEGA, keyed by their handle.
     pub(crate) nodes: HashMap<String, Node>,
