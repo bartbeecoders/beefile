@@ -52,7 +52,7 @@ The Wayland app id is `BeeFile`, so a Hyprland rule can match it by that name.
 | `d` or Delete | Trash |
 | Shift-D or Shift-Delete | Delete permanently, after confirm |
 | `r` or F2 | Rename |
-| `n` / Shift-N | New file / new folder |
+| `n` / Shift-N | New file / new folder (also on the right-click menu of the list) |
 | `/` | Filter |
 | Ctrl-L | Go to a path |
 | `.` or Ctrl-H | Show or hide hidden files |
@@ -71,6 +71,25 @@ BeeFile will not trash or delete `/`, your home directory, or a top-level direct
 ## Layout
 
 Places on the left include Home, the usual XDG folders that exist, `/`, and each mount under `/run/media/$USER`. Favorites are listed under Places once you add one. They are stored one path per line in `~/.config/beefile/favorites`, or under `$XDG_CONFIG_HOME` when that is set. Extension links live in `~/.config/beefile/openers`: one line is the extension, a tab, then a desktop id such as `imv.desktop` or a command. `%f` in a command is the file. The tab bar appears above the path bar once a second tab is open. Each tab keeps its own folder, history, cursor, marks, filter, and sort. Drag files over a tab to switch to it, then drop them on a folder there, or drop them on the tab itself to move them into its folder. Hold Ctrl to copy. Root and each drive under Media show how full they are: a percentage, a bar that runs from green when empty to red when full, and the free space. The path bar is clickable. A dot marks a selected file. Folder names use the accent color. Symlinks use the link color.
+
+## MEGA
+
+**MEGA** under Cloud in the sidebar opens your MEGA Cloud Drive. The first time, BeeFile asks for your email, your password (shown as dots), and a 2FA code if the account uses one. It keeps only the session, in your desktop keyring (`secret-tool`, service `mega`), never the password. Later starts resume that session.
+
+The first connection reads the whole file list (about 13 s for 64,000 items). BeeFile then keeps it in `~/.local/state/beefile/mega-tree.bin`, encrypted with a key kept in the keyring, so later starts show MEGA at once and catch up through MEGA's change feed. Renames and new files made elsewhere show up while BeeFile runs. Logging out deletes the cache and its key.
+
+MEGA folders work like local ones:
+
+- Browse, sort, filter, tabs, disk usage (`u`, instant, sizes come from the list) and the preview pane. Text and images up to 16 MB are downloaded to `~/.cache/beefile/mega` to preview.
+- Enter on a file downloads it to the cache and opens it.
+- `y` / `x` then `p`, or drag and drop, copy and move between MEGA and local folders in both directions, and within MEGA. Downloads run four files at a time. Moving across ends with the originals in MEGA's Rubbish Bin or the desktop Trash, never deleted outright. Names already taken at the destination are skipped.
+- `n` / `N` make a file or folder, `r` renames, `d` moves to MEGA's Rubbish Bin, `D` deletes for good, `i` shows properties with the folder total.
+- Dragging MEGA files into another app hands over the cached copies. Files not cached yet are downloaded first; drag again once that is done.
+- The status bar shows transfers as they run: files, bytes and speed.
+
+Right-click a MEGA item for these actions, or MEGA in the sidebar to read the file list again, or to disconnect and log out.
+
+`vendor/mega` is the `mega` crate 0.8.0 with three changes: it answers MEGA's proof-of-work check (HTTP 402 with `X-Hashcash`, ported from the official MEGA SDK), `Node` is `Clone`, the client can wait for the change feed and end a session without exclusive access, uploads and new folders can target a parent by handle and return the new handle, and `Node`/`Nodes` are serializable for the tree cache. `tools/mega-probe` is the test tool used to choose the crate.
 
 ## Preview
 

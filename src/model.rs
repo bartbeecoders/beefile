@@ -94,7 +94,9 @@ impl Listing {
     }
 
     pub fn set_cwd(&mut self, cwd: &Path) {
-        self.parent = if cwd == Path::new("/") {
+        // `mega:` is the top of MEGA's Cloud Drive.
+        let mega_root = cwd.as_os_str() == "mega:" || cwd.as_os_str() == "mega:/";
+        self.parent = if cwd == Path::new("/") || mega_root {
             None
         } else {
             cwd.parent().map(Path::to_path_buf)

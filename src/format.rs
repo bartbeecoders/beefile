@@ -58,6 +58,23 @@ pub struct Crumb {
 
 /// Breadcrumb segments. Under `$HOME` the first crumb is `~`.
 pub fn crumbs(path: &Path, home: &Path) -> Vec<Crumb> {
+    if path.as_os_str().to_string_lossy().starts_with("mega:") {
+        let mut acc = PathBuf::from("mega:");
+        let mut out = vec![Crumb {
+            label: "MEGA".into(),
+            path: acc.clone(),
+        }];
+        for component in path.components().skip(1) {
+            if let Component::Normal(name) = component {
+                acc.push(name);
+                out.push(Crumb {
+                    label: name.to_string_lossy().into_owned(),
+                    path: acc.clone(),
+                });
+            }
+        }
+        return out;
+    }
     let under_home = path.starts_with(home);
     let mut out = Vec::new();
     let mut acc = if under_home {

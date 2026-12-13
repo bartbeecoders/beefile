@@ -1,0 +1,23 @@
+[package]
+name = "mega-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Times MEGA login and file-tree loading with the mega and megalib crates"
+
+[dependencies]
+mega = "0.8"
+megalib = "0.11"
+tokio = { version = "1", features = ["full"] }
+reqwest = "0.12"
+rpassword = "7"
+tokio-util = { version = "0.7", features = ["compat"] }
+
+[dev-dependencies]
+sha2 = "0.10"
+base64 = "0.22"
+
+# mega 0.8.0 plus MEGA's hashcash proof-of-work answer (HTTP 402 + X-Hashcash),
+# which current MEGA servers require. See ../../vendor/mega/src/hashcash.rs.
+[patch.crates-io]
+mega = { path = "../../vendor/mega" }

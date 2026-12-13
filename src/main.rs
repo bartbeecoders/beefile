@@ -1,4 +1,5 @@
 mod browser;
+mod cloud;
 mod format;
 mod fsops;
 mod model;
