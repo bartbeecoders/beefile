@@ -112,7 +112,7 @@ const HELP: &[(&str, &str)] = &[
     ("t", "Cycle color theme"),
     ("Ctrl-R  F5", "Refresh"),
     ("?", "Help"),
-    ("Esc", "Cancel, then clear filter"),
+    ("Esc", "Cancel, stop a copy, then clear filter"),
     ("q    Ctrl-Q", "Quit"),
 ];
 
@@ -381,6 +381,8 @@ pub struct Browser {
     error: Option<String>,
     note: Option<String>,
     busy: bool,
+    /// The running work is a copy, move or transfer that Esc can stop.
+    can_cancel: bool,
     free: Option<u64>,
     generation: u64,
     pending_select: Option<String>,
@@ -508,6 +510,7 @@ impl Browser {
             error: None,
             note: None,
             busy: false,
+            can_cancel: false,
             free: None,
             generation: 0,
             pending_select: select,
@@ -984,7 +987,9 @@ impl Browser {
             cx.notify();
             return;
         }
+        fsops::reset_cancel();
         self.busy = true;
+        self.can_cancel = false;
         self.note = Some(label.into());
         self.error = None;
         cx.notify();
@@ -994,7 +999,13 @@ impl Browser {
             let result = executor.spawn(async move { work() }).await;
             this.update(cx, |this, cx| {
                 this.busy = false;
+                this.can_cancel = false;
+                fsops::reset_cancel();
                 match result {
+                    Err(err) if err == fsops::CANCELLED => {
+                        this.note = Some("Cancelled. What was done before stays.".into());
+                        this.error = None;
+                    }
                     Ok(message) => {
                         this.note = Some(message);
                         this.error = None;
@@ -1035,6 +1046,19 @@ impl Browser {
             .ok();
         })
         .detach();
+    }
+
+    /// `spawn_work` for copies, moves and transfers: Esc stops them.
+    fn spawn_cancellable<F>(&mut self, cx: &mut Context<Self>, label: &str, clear_cut: bool, work: F)
+    where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
+        if self.busy {
+            self.spawn_work(cx, label, clear_cut, work);
+            return;
+        }
+        self.spawn_work(cx, &format!("{label}   esc cancels"), clear_cut, work);
+        self.can_cancel = true;
     }
 
     fn confirm_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1566,7 +1590,7 @@ impl Browser {
             self.transfer_mega(sources, dest, !cut, cut, cx);
             return;
         }
-        self.spawn_work(cx, "Pasting…", cut, move || {
+        self.spawn_cancellable(cx, "Pasting…", cut, move || {
             let count = sources.len();
             for src in &sources {
                 if cut {
@@ -1617,7 +1641,7 @@ impl Browser {
         {
             return;
         }
-        self.spawn_work(
+        self.spawn_cancellable(
             cx,
             if copy { "Copying…" } else { "Moving…" },
             false,
@@ -1837,6 +1861,14 @@ impl Browser {
         }
         if self.prompt.is_some() {
             self.close_prompt(true, window);
+            cx.notify();
+            return;
+        }
+        if self.busy && self.can_cancel {
+            fsops::request_cancel();
+            self.can_cancel = false;
+            self.note = Some("Cancelling…".into());
+            self.error = None;
             cx.notify();
             return;
         }
@@ -2416,7 +2448,11 @@ impl Browser {
                     Some(text) => {
                         seen = true;
                         if this.error.is_none() {
-                            this.note = Some(text);
+                            this.note = Some(if this.can_cancel {
+                                format!("{text}   esc cancels")
+                            } else {
+                                text
+                            });
                             cx.notify();
                         }
                         true
@@ -2453,13 +2489,13 @@ impl Browser {
         let to_mega = cloud::is_remote(&dest);
         let mega = Arc::clone(&self.mega);
         match (from_mega, to_mega) {
-            (true, true) if copy => self.spawn_work(cx, "Copying on MEGA…", clear_cut, move || {
+            (true, true) if copy => self.spawn_cancellable(cx, "Copying on MEGA…", clear_cut, move || {
                 mega.copy_within(&sources, &dest)
             }),
             (true, true) => self.spawn_work(cx, "Moving on MEGA…", clear_cut, move || {
                 mega.move_into(&sources, &dest)
             }),
-            (true, false) => self.spawn_work(cx, "Downloading from MEGA…", clear_cut, move || {
+            (true, false) => self.spawn_cancellable(cx, "Downloading from MEGA…", clear_cut, move || {
                 let message = mega.download_into(&sources, &dest)?;
                 if copy {
                     return Ok(message);
@@ -2477,7 +2513,7 @@ impl Browser {
                 }
                 Ok(format!("{message}, originals moved to MEGA's Rubbish Bin"))
             }),
-            (false, true) => self.spawn_work(cx, "Uploading to MEGA…", clear_cut, move || {
+            (false, true) => self.spawn_cancellable(cx, "Uploading to MEGA…", clear_cut, move || {
                 let message = mega.upload_into(&sources, &dest)?;
                 if copy {
                     return Ok(message);
@@ -2517,7 +2553,7 @@ impl Browser {
             return Some(local);
         }
         let mega = Arc::clone(&self.mega);
-        self.spawn_work(cx, "Downloading for the drag…", false, move || {
+        self.spawn_cancellable(cx, "Downloading for the drag…", false, move || {
             for path in &missing {
                 mega.download_file(path, &cloud::cache_path(path))?;
             }

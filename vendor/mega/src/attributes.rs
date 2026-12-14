@@ -17,9 +17,10 @@ pub(crate) struct NodeAttributes {
     /// The encoded fingerprint for the node.
     #[serde(rename = "c", skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
-    /// The last modified date of the node.
-    #[serde(rename = "t", skip_serializing_if = "Option::is_none")]
-    pub modified_at: Option<i64>,
+    // BeeFile: "t" is not a time. In the official SDK it holds the node's
+    // tags (comma separated); the modified time lives in the fingerprint "c".
+    // Reading "t" as a number broke decoding of tagged files. It now stays
+    // in `other` with everything else, so it is kept on rewrite.
     /// Catch-all for the remaining fields (if any).
     #[serde(flatten)]
     pub other: HashMap<String, Value>,

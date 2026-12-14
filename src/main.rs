@@ -1,6 +1,8 @@
 mod browser;
 mod cloud;
 mod format;
+mod mcp;
+mod media;
 mod fsops;
 mod model;
 mod openers;
@@ -27,6 +29,22 @@ fn main() {
             println!("beefile {}", version::label());
             return;
         }
+        if arg == "--mcp" {
+            // stdout carries the protocol: nothing else may print there.
+            mcp::serve();
+            return;
+        }
+        if arg == "--run-plan" {
+            let Some(id) = args.next() else {
+                eprintln!("beefile --run-plan PLAN_ID");
+                std::process::exit(2);
+            };
+            if let Err(err) = mcp::run_plan_cli(&id) {
+                eprintln!("beefile: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
         let (cwd, select) = fsops::launch_target(Some(PathBuf::from(arg)));
         run(cwd, select);
         return;
@@ -43,6 +61,8 @@ A fast file manager for Omarchy.
 
 Usage:
   beefile [PATH]
+  beefile --mcp                 MCP server on stdio, for AI agents
+  beefile --run-plan PLAN_ID    run an MCP import plan here, with progress
   beefile --help
 
 PATH is a directory, or a file (opens its folder and selects the file).

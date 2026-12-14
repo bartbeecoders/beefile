@@ -91,6 +91,34 @@ Right-click a MEGA item for these actions, or MEGA in the sidebar to read the fi
 
 `vendor/mega` is the `mega` crate 0.8.0 with three changes: it answers MEGA's proof-of-work check (HTTP 402 with `X-Hashcash`, ported from the official MEGA SDK), `Node` is `Clone`, the client can wait for the change feed and end a session without exclusive access, uploads and new folders can target a parent by handle and return the new handle, and `Node`/`Nodes` are serializable for the tree cache. `tools/mega-probe` is the test tool used to choose the crate.
 
+## AI agents (MCP)
+
+`beefile --mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on stdio. It lets AI agents such as Claude Code or Grok work with your photos and your MEGA drive, for example: "copy all images from ~/Fotos to MEGA, sorted by year and month, without duplicates, with descriptions".
+
+Register it once:
+
+```sh
+scripts/install-omarchy.sh                      # puts beefile in ~/.local/bin
+claude mcp add beefile -- ~/.local/bin/beefile --mcp
+```
+
+Other clients take the usual entry: `"beefile": { "command": "/home/you/.local/bin/beefile", "args": ["--mcp"] }` under `mcpServers`.
+
+What an agent can do:
+
+- **Local files: read only.** List folders, scan photos and videos, look at small previews. Nothing local is changed, moved or deleted.
+- **MEGA:** list, upload, make folders, move, rename, set descriptions and tags (shown in MEGA's apps), and move items to the Rubbish Bin. There is no permanent delete.
+- **No logins.** The server uses the MEGA session that BeeFile's window saved in the keyring. Log in there once first.
+
+How a photo import goes:
+
+1. `scan_media` reads a folder: dates from EXIF, video headers, file names (`IMG_20180412_143502`) and folder names (`201804__`, `2012-06-23 Party`), cameras, and exact duplicates (same size, then same SHA-256). About 20 s for 7,600 files.
+2. `plan_import` writes a plan to `~/.local/state/beefile/mcp/plans/`: each file's MEGA destination (`{year}/{month}` by default), dated names (`2018-04-12_143502_IMG_1234.jpg`), duplicates and non-media skipped.
+3. The agent shows you the plan and changes it on request with `plan_update`: dates, destinations, skips, and descriptions and tags per file or per source folder. It can look at photos with `preview_image` to write them.
+4. `plan_run` uploads, only after you agree. Photos without an EXIF date get one written into the uploaded copy, and descriptions and tags go into the copy too (EXIF, XMP and IPTC keywords, via `exiv2`). The originals stay as they are. When only the month is known, EXIF gets the 1st at noon and XMP keeps "2018-04". A run can be stopped and started again: uploaded files are skipped, failed ones retried. `beefile --run-plan PLAN_ID` runs a plan in a terminal with progress, without an agent.
+
+To spare the MEGA account, uploads go one file at a time at most about three a second. Moves and metadata changes go 25 to an API call, and a run stops after five failures in a row or when MEGA reports a block.
+
 ## Preview
 
 The pane on the right shows the row under the cursor, so a click or a move with the keys previews it. Text files show with line numbers in the desktop's monospace font (the first 2,000 lines or 256 KB). Images show scaled to fit: PNG, JPEG, GIF, WebP, BMP, ICO, TIFF and SVG. A folder lists what is inside it. Other files show their type, size and date. The wheel scrolls the pane.

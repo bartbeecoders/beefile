@@ -9,7 +9,7 @@
 //! The session (not the password) is kept in the desktop keyring through
 //! `secret-tool`, so a later start resumes it without logging in again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -84,6 +84,9 @@ struct Shared {
     manual_reload: Mutex<Option<Instant>>,
     /// MEGA answered EBLOCKED: send nothing more.
     blocked: AtomicBool,
+    /// Folders and files made by this process that the change feed may not
+    /// have brought into the tree yet: path → handle.
+    made: Mutex<HashMap<PathBuf, String>>,
 }
 
 impl Shared {
@@ -110,6 +113,10 @@ pub struct Item {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+    pub modified: Option<SystemTime>,
+    /// MEGA's description ("des") and tags ("t"), as MEGA's apps show them.
+    pub description: Option<String>,
+    pub tags: Vec<String>,
 }
 
 impl Mega {
@@ -135,6 +142,7 @@ impl Mega {
             cache_saved: Mutex::new(None),
             manual_reload: Mutex::new(None),
             blocked: AtomicBool::new(false),
+            made: Mutex::new(HashMap::new()),
         });
         (Self { runtime, shared }, rx)
     }
@@ -387,6 +395,9 @@ impl Mega {
         if report {
             self.end_progress();
         }
+        if progress.is_cancelled() {
+            return Err(crate::fsops::CANCELLED.into());
+        }
         result
     }
 
@@ -448,6 +459,9 @@ impl Mega {
                 .await
         });
         self.end_progress();
+        if progress.is_cancelled() {
+            return Err(crate::fsops::CANCELLED.into());
+        }
         result?;
         let mut message = format!(
             "Downloaded {total} {} from MEGA",
@@ -689,6 +703,9 @@ async fn fetch(
     dest: &Path,
     progress: &Arc<Progress>,
 ) -> Result<(), String> {
+    if progress.is_cancelled() {
+        return Err(crate::fsops::CANCELLED.into());
+    }
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -719,6 +736,9 @@ fn item(parent: &Path, node: &mega::Node) -> Item {
         name: node.name().to_string(),
         is_dir: !node.kind().is_file(),
         size: node.size(),
+        modified: modified(node),
+        description: node.description().map(str::to_string),
+        tags: node.tags(),
     }
 }
 
@@ -921,7 +941,8 @@ fn write_cache(json: &[u8]) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok();
     let path = cache_file();
-    let tmp = path.with_extension("tmp");
+    // Per process: the window and the MCP server may both be saving.
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -980,7 +1001,7 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn new(verb: &'static str, files: u64, bytes: u64) -> Arc<Self> {
+    pub fn new(verb: &'static str, files: u64, bytes: u64) -> Arc<Self> {
         Arc::new(Self {
             verb,
             files_total: AtomicU64::new(files),
@@ -991,8 +1012,41 @@ impl Progress {
         })
     }
 
+    /// Files done, files in all, bytes done, bytes in all.
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.files_done.load(Ordering::Relaxed),
+            self.files_total.load(Ordering::Relaxed),
+            self.bytes_done.load(Ordering::Relaxed),
+            self.bytes_total.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Count a file that was skipped or failed, so totals still add up.
+    pub fn skip(&self, bytes: u64) {
+        self.files_done.fetch_add(1, Ordering::Relaxed);
+        self.bytes_done.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Esc in the browser (`fsops::request_cancel`): the byte counter then
+    /// fails the read or write in flight, and no new file starts.
+    pub fn is_cancelled(&self) -> bool {
+        crate::fsops::cancel_requested()
+    }
+
+    fn check(&self) -> std::io::Result<()> {
+        if self.is_cancelled() {
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"))
+        } else {
+            Ok(())
+        }
+    }
+
     /// `Uploading 3 of 12 · 1.2 GB of 4.0 GB · 85.0 MB/s`
     pub fn text(&self) -> String {
+        if self.is_cancelled() {
+            return "Cancelling…".into();
+        }
         let files_total = self.files_total.load(Ordering::Relaxed);
         let files_done = self.files_done.load(Ordering::Relaxed);
         let done = self.bytes_done.load(Ordering::Relaxed);
@@ -1029,6 +1083,9 @@ impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Counted<T> {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(Err(err)) = self.progress.as_ref().map(|progress| progress.check()) {
+            return std::task::Poll::Ready(Err(err));
+        }
         let before = buf.filled().len();
         let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Some(progress) = &self.progress {
@@ -1045,6 +1102,9 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<T> {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Some(Err(err)) = self.progress.as_ref().map(|progress| progress.check()) {
+            return std::task::Poll::Ready(Err(err));
+        }
         let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
         if let (std::task::Poll::Ready(Ok(written)), Some(progress)) = (&poll, &self.progress) {
             progress.bytes_done.fetch_add(*written as u64, Ordering::Relaxed);
@@ -1158,11 +1218,17 @@ impl Mega {
         let since = self.version();
         let result = self.runtime.handle().block_on(async {
             for (path, name) in &roots {
+                if progress.is_cancelled() {
+                    break;
+                }
                 upload_tree(&client, parent.handle(), path, name, &progress).await?;
             }
             Ok::<(), String>(())
         });
         self.end_progress();
+        if progress.is_cancelled() {
+            return Err(crate::fsops::CANCELLED.into());
+        }
         result?;
         self.settle(since);
         let mut message = format!(
@@ -1228,31 +1294,50 @@ impl Mega {
         Ok(())
     }
 
-    /// Move MEGA items into another MEGA folder.
+    /// Move MEGA items into another MEGA folder, 25 per API call.
     pub fn move_into(&self, sources: &[PathBuf], into: &Path) -> Result<String, String> {
         let client = self.client()?;
         let parent = self.node(into)?;
+        if parent.kind().is_file() {
+            return Err(format!("{} is a file", into.display()));
+        }
         let taken = self.child_names(into);
-        let mut moved = 0usize;
+        let mut nodes = Vec::new();
         let mut skipped = 0usize;
-        let since = self.version();
         for source in sources {
             if into.starts_with(source) {
                 return Err(format!("Cannot move {} into itself", source.display()));
             }
-            let node = self.node(source)?;
             if source.parent() == Some(into) {
                 continue;
             }
+            let node = self.node(source)?;
             if taken.contains(node.name()) {
                 skipped += 1;
                 continue;
             }
-            self.runtime
+            nodes.push(node);
+        }
+        let since = self.version();
+        let mut moved = 0usize;
+        let mut failed = Vec::new();
+        for (index, chunk) in nodes.chunks(25).enumerate() {
+            if index > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let moves: Vec<(&mega::Node, &str)> =
+                chunk.iter().map(|node| (node, parent.handle())).collect();
+            let results = self
+                .runtime
                 .handle()
-                .block_on(client.move_node(&node, &parent))
-                .map_err(|err| format!("Moving {}: {}", node.name(), describe(&err)))?;
-            moved += 1;
+                .block_on(client.move_nodes(&moves))
+                .map_err(|err| format!("Moving: {}", describe(&err)))?;
+            for (node, result) in chunk.iter().zip(results) {
+                match result {
+                    Ok(()) => moved += 1,
+                    Err(err) => failed.push(format!("{}: {}", node.name(), describe(&err))),
+                }
+            }
         }
         if moved > 0 {
             self.settle(since);
@@ -1260,6 +1345,9 @@ impl Mega {
         let mut message = format!("Moved {moved}");
         if skipped > 0 {
             message.push_str(&format!(", {skipped} skipped: name already taken"));
+        }
+        if !failed.is_empty() {
+            message.push_str(&format!(", {} failed: {}", failed.len(), failed.join("; ")));
         }
         Ok(message)
     }
@@ -1371,6 +1459,263 @@ impl Mega {
     }
 }
 
+// ---------------------------------------------------------------------------
+// For the MCP server: bulk work with paths given in full
+
+/// MEGA's limits, from the official SDK (megaapi.h, megaclient.h).
+pub const MAX_DESCRIPTION: usize = 3000;
+pub const MAX_TAGS: usize = 10;
+pub const MAX_TAGS_SIZE: usize = 3000;
+
+/// Check a description and tags against MEGA's rules.
+pub fn check_metadata(description: Option<&str>, tags: Option<&[String]>) -> Result<(), String> {
+    if let Some(description) = description {
+        if description.len() > MAX_DESCRIPTION {
+            return Err(format!("A description holds at most {MAX_DESCRIPTION} bytes"));
+        }
+    }
+    if let Some(tags) = tags {
+        if tags.len() > MAX_TAGS {
+            return Err(format!("At most {MAX_TAGS} tags"));
+        }
+        if tags.iter().any(|tag| tag.trim().is_empty() || tag.contains(',')) {
+            return Err("Tags must not be empty or contain commas".into());
+        }
+        if tags.iter().map(|tag| tag.len() + 1).sum::<usize>() > MAX_TAGS_SIZE {
+            return Err(format!("Tags hold at most {MAX_TAGS_SIZE} bytes together"));
+        }
+    }
+    Ok(())
+}
+
+/// Attribute changes for a description and tags. Empty means remove.
+fn metadata_updates(
+    description: Option<&str>,
+    tags: Option<&[String]>,
+) -> HashMap<String, Option<String>> {
+    let mut updates = HashMap::new();
+    if let Some(description) = description {
+        let description = description.trim();
+        updates.insert(
+            "des".to_string(),
+            (!description.is_empty()).then(|| description.to_string()),
+        );
+    }
+    if let Some(tags) = tags {
+        let joined = tags
+            .iter()
+            .map(|tag| tag.trim())
+            .collect::<Vec<_>>()
+            .join(",");
+        updates.insert("t".to_string(), (!joined.is_empty()).then_some(joined));
+    }
+    updates
+}
+
+/// A MEGA path with a new description and tags (None: leave as is).
+pub type MetadataChange = (PathBuf, Option<String>, Option<Vec<String>>);
+
+/// What happened to one upload.
+pub enum Uploaded {
+    Done,
+    /// The name was already taken at the destination: left alone.
+    Exists,
+}
+
+impl Mega {
+    /// Connect with the saved session and wait for the file list. Never
+    /// logs in with a password: that only happens in BeeFile's window.
+    pub fn connect_and_wait(&self, timeout: Duration) -> Result<(), String> {
+        match self.status() {
+            Status::Ready => return Ok(()),
+            Status::Off { saved: false } => {
+                return Err("MEGA is not connected. Open BeeFile, click MEGA in the sidebar and log in once; \
+                            the MCP server then uses the saved session."
+                    .into())
+            }
+            _ => {}
+        }
+        if !self.connect() {
+            return Err("No saved MEGA session. Log in once in BeeFile's window.".into());
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.status() {
+                Status::Ready => return Ok(()),
+                Status::Failed(err) => return Err(err),
+                Status::NeedsCode | Status::Off { .. } => {
+                    return Err("MEGA needs a login. Log in once in BeeFile's window.".into())
+                }
+                _ if Instant::now() > deadline => {
+                    return Err("MEGA is still loading the file list. Try again in a minute.".into())
+                }
+                _ => std::thread::sleep(Duration::from_millis(200)),
+            }
+        }
+    }
+
+    /// The handle of a folder, from the tree or from what this process made.
+    fn folder_handle(&self, path: &Path) -> Option<String> {
+        if let Some(handle) = self.shared.made.lock().unwrap().get(path) {
+            return Some(handle.clone());
+        }
+        let guard = self.shared.nodes.blocking_read();
+        let node = resolve(guard.as_ref()?, path)?;
+        (!node.kind().is_file()).then(|| node.handle().to_string())
+    }
+
+    fn name_taken(&self, dir: &Path, name: &str) -> bool {
+        let path = dir.join(name);
+        self.shared.made.lock().unwrap().contains_key(&path)
+            || self.child_names(dir).contains(name)
+    }
+
+    /// Make a folder and any missing folders above it (like mkdir -p).
+    /// Returns its handle. Blocking.
+    pub fn ensure_folder(&self, path: &Path) -> Result<String, String> {
+        if !is_remote(path) {
+            return Err(format!("Not a MEGA path: {}", path.display()));
+        }
+        let client = self.client()?;
+        let mut current = root();
+        let mut handle = self
+            .folder_handle(&current)
+            .ok_or("MEGA is not connected")?;
+        for name in names(path) {
+            check_name(&name)?;
+            let next = current.join(&name);
+            handle = match self.folder_handle(&next) {
+                Some(handle) => handle,
+                None => {
+                    if self.stat(&next).is_some_and(|item| !item.is_dir) {
+                        return Err(format!("{} is a file", next.display()));
+                    }
+                    let made = self
+                        .runtime
+                        .handle()
+                        .block_on(client.create_folder_by_handle(&handle, &name))
+                        .map_err(|err| format!("Creating {}: {}", next.display(), describe(&err)))?;
+                    self.shared.made.lock().unwrap().insert(next.clone(), made.clone());
+                    made
+                }
+            };
+            current = next;
+        }
+        Ok(handle)
+    }
+
+    /// Upload one local file to the full MEGA path `dest`, making folders
+    /// as needed, with an optional description and tags. A taken name is
+    /// left alone. Blocking.
+    pub fn upload_file_to(
+        &self,
+        local: &Path,
+        dest: &Path,
+        description: Option<&str>,
+        tags: Option<&[String]>,
+        progress: Option<&Arc<Progress>>,
+    ) -> Result<Uploaded, String> {
+        check_metadata(description, tags)?;
+        let dir = dest.parent().map(Path::to_path_buf).unwrap_or_else(root);
+        let name = dest
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("No file name in {}", dest.display()))?;
+        check_name(&name)?;
+        let parent = self.ensure_folder(&dir)?;
+        if self.name_taken(&dir, &name) {
+            return Ok(Uploaded::Exists);
+        }
+        let client = self.client()?;
+        let extra: HashMap<String, String> = metadata_updates(description, tags)
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .collect();
+        let progress = progress.cloned().unwrap_or_else(|| Progress::new("Uploading", 1, 0));
+        let handle = self.runtime.handle().block_on(async {
+            use tokio_util::compat::TokioAsyncReadCompatExt;
+            let meta = tokio::fs::metadata(local)
+                .await
+                .map_err(|err| format!("{}: {err}", local.display()))?;
+            let file = tokio::fs::File::open(local)
+                .await
+                .map_err(|err| format!("{}: {err}", local.display()))?;
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .and_then(|age| chrono::DateTime::from_timestamp(age.as_secs() as i64, 0))
+                .map(mega::LastModified::Set)
+                .unwrap_or(mega::LastModified::Now);
+            let reader = Counted {
+                inner: file,
+                progress: Some(Arc::clone(&progress)),
+            };
+            client
+                .upload_with_attributes(&parent, &name, meta.len(), reader.compat(), modified, extra)
+                .await
+                .map_err(|err| format!("Uploading {name}: {}", describe(&err)))
+        })?;
+        progress.files_done.fetch_add(1, Ordering::Relaxed);
+        self.shared.made.lock().unwrap().insert(dest.to_path_buf(), handle);
+        Ok(Uploaded::Done)
+    }
+
+    /// Set descriptions and tags on many MEGA items, 25 per API call with
+    /// a pause between calls. `None` leaves a field as it is; an empty
+    /// value removes it. Returns one result per item. Blocking.
+    pub fn set_metadata(
+        &self,
+        items: &[MetadataChange],
+    ) -> Result<Vec<Result<(), String>>, String> {
+        let client = self.client()?;
+        let mut results: Vec<Result<(), String>> = Vec::with_capacity(items.len());
+        for (index, chunk) in items.chunks(25).enumerate() {
+            if index > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let mut nodes = Vec::new();
+            let mut slots = Vec::new();
+            for (path, description, tags) in chunk {
+                let checked = check_metadata(description.as_deref(), tags.as_deref())
+                    .and_then(|()| self.node(path));
+                match checked {
+                    Ok(node) => {
+                        slots.push(results.len());
+                        results.push(Ok(()));
+                        nodes.push((node, metadata_updates(description.as_deref(), tags.as_deref())));
+                    }
+                    Err(err) => results.push(Err(err)),
+                }
+            }
+            if nodes.is_empty() {
+                continue;
+            }
+            let changes: Vec<(&mega::Node, HashMap<String, Option<String>>)> = nodes
+                .iter()
+                .map(|(node, updates)| (node, updates.clone()))
+                .collect();
+            let done = self
+                .runtime
+                .handle()
+                .block_on(client.set_attributes(&changes))
+                .map_err(|err| describe(&err))?;
+            for (slot, result) in slots.into_iter().zip(done) {
+                results[slot] = result.map_err(|err| describe(&err));
+            }
+        }
+        Ok(results)
+    }
+}
+
+/// MEGA allows almost any name; refuse the ones that break paths here.
+fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(format!("Not a usable name: {name:?}"));
+    }
+    Ok(())
+}
+
 fn futures_util_empty() -> tokio_util::compat::Compat<tokio::io::Empty> {
     use tokio_util::compat::TokioAsyncReadCompatExt;
     tokio::io::empty().compat()
@@ -1427,6 +1772,9 @@ async fn upload_tree(
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            if progress.is_cancelled() {
+                break;
+            }
             Box::pin(upload_tree(client, &handle, &child, &child_name, progress)).await?;
         }
         return Ok(());

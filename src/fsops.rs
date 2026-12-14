@@ -5,7 +5,38 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Set by Esc while a copy runs. Copies check it between files and every
+/// few megabytes inside a file; MEGA transfers check it as bytes pass.
+/// One copy or move runs at a time.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// The error a cancelled copy or move ends with.
+pub const CANCELLED: &str = "Cancelled";
+
+/// Ask the running copy or move to stop.
+pub fn request_cancel() {
+    CANCEL.store(true, Ordering::Relaxed);
+}
+
+/// Clear a stale request before new work starts.
+pub fn reset_cancel() {
+    CANCEL.store(false, Ordering::Relaxed);
+}
+
+pub fn cancel_requested() -> bool {
+    CANCEL.load(Ordering::Relaxed)
+}
+
+fn check_cancel() -> Result<(), String> {
+    if cancel_requested() {
+        Err(CANCELLED.into())
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Place {
@@ -271,6 +302,7 @@ pub fn drop_into(sources: &[PathBuf], dest: &Path, copy: bool) -> Result<String,
     }
     let mut done = 0usize;
     for src in sources {
+        check_cancel()?;
         if !exists(src) {
             return Err(format!("Missing {}", src.display()));
         }
@@ -341,7 +373,13 @@ pub fn move_into(src: &Path, dest_dir: &Path) -> Result<(), String> {
     match fs::rename(src, &dest) {
         Ok(()) => Ok(()),
         Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
-            copy_path(src, &dest)?;
+            if let Err(err) = copy_path(src, &dest) {
+                // The source is whole: take back the half copy.
+                if err == CANCELLED {
+                    let _ = delete_permanent(&dest);
+                }
+                return Err(err);
+            }
             delete_permanent(src)
         }
         Err(err) => Err(io_msg("Moving", src, err)),
@@ -359,6 +397,7 @@ pub fn copy_path(src: &Path, dest: &Path) -> Result<(), String> {
 }
 
 fn copy_rec(src: &Path, dest: &Path) -> Result<(), String> {
+    check_cancel()?;
     let meta = fs::symlink_metadata(src).map_err(|err| io_msg("Copying", src, err))?;
     let file_type = meta.file_type();
     if file_type.is_symlink() {
@@ -375,9 +414,34 @@ fn copy_rec(src: &Path, dest: &Path) -> Result<(), String> {
         }
         return Ok(());
     }
-    fs::copy(src, dest)
-        .map(|_| ())
-        .map_err(|err| io_msg("Copying", src, err))
+    copy_file(src, dest, &meta)
+}
+
+/// Copy one file in chunks, so Esc stops a large file part way. `io::copy`
+/// between files still uses `copy_file_range` on Linux.
+fn copy_file(src: &Path, dest: &Path, meta: &fs::Metadata) -> Result<(), String> {
+    use std::io::Read;
+    const CHUNK: u64 = 8 << 20;
+    let input = File::open(src).map_err(|err| io_msg("Copying", src, err))?;
+    let mut output = File::create_new(dest).map_err(|err| io_msg("Copying", dest, err))?;
+    let result = (|| {
+        loop {
+            check_cancel()?;
+            let copied = io::copy(&mut (&input).take(CHUNK), &mut output)
+                .map_err(|err| io_msg("Copying", src, err))?;
+            if copied < CHUNK {
+                break;
+            }
+        }
+        output
+            .set_permissions(meta.permissions())
+            .map_err(|err| io_msg("Copying", dest, err))
+    })();
+    if result.is_err() {
+        // A file cut short is worse than none.
+        let _ = fs::remove_file(dest);
+    }
+    result
 }
 
 /// Move `path` into the FreeDesktop trash. Same-filesystem files use
@@ -1094,6 +1158,19 @@ mod tests {
         let (folder, none) = resolve_start(dir.path()).unwrap();
         assert!(none.is_none());
         assert_eq!(folder, fs::canonicalize(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn copies_large_files_in_chunks() {
+        let dir = scratch();
+        let src = dir.path().join("big.bin");
+        let data: Vec<u8> = (0..(17u32 << 20) + 5).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &data).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        let dest = dir.path().join("copy.bin");
+        copy_path(&src, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o777, 0o640);
     }
 
     #[test]

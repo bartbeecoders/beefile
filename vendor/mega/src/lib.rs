@@ -669,8 +669,7 @@ impl Client {
 
                     let fingerprint = attrs.extract_fingerprint();
 
-                    let modified_at = (attrs.modified_at)
-                        .or_else(|| fingerprint.as_ref().map(|it| it.modified_at))
+                    let modified_at = fingerprint.as_ref().map(|it| it.modified_at)
                         .and_then(|timestamp| Utc.timestamp_opt(timestamp, 0).single());
 
                     let node = Node {
@@ -696,6 +695,7 @@ impl Client {
                         download_id: None,
                         thumbnail_handle,
                         preview_image_handle,
+                        attrs: attrs.other,
                     };
 
                     if let Some(parent) = nodes.get_mut(&file.parent) {
@@ -728,6 +728,7 @@ impl Client {
                         download_id: None,
                         thumbnail_handle,
                         preview_image_handle,
+                        attrs: HashMap::default(),
                     };
                     nodes.insert(node.handle.clone(), node);
                 }
@@ -755,6 +756,7 @@ impl Client {
                         download_id: None,
                         thumbnail_handle,
                         preview_image_handle,
+                        attrs: HashMap::default(),
                     };
                     nodes.insert(node.handle.clone(), node);
                 }
@@ -782,6 +784,7 @@ impl Client {
                         download_id: None,
                         thumbnail_handle,
                         preview_image_handle,
+                        attrs: HashMap::default(),
                     };
                     nodes.insert(node.handle.clone(), node);
                 }
@@ -882,8 +885,7 @@ impl Client {
 
                 let fingerprint = attrs.extract_fingerprint();
 
-                let modified_at = (attrs.modified_at)
-                    .or_else(|| fingerprint.as_ref().map(|it| it.modified_at))
+                let modified_at = fingerprint.as_ref().map(|it| it.modified_at)
                     .and_then(|timestamp| Utc.timestamp_opt(timestamp, 0).single());
 
                 let node = Node {
@@ -903,6 +905,7 @@ impl Client {
                     download_id: Some(node_id.to_string()),
                     thumbnail_handle: None,
                     preview_image_handle: None,
+                    attrs: attrs.other,
                 };
 
                 nodes.insert(node.handle.clone(), node);
@@ -1005,8 +1008,7 @@ impl Client {
 
                             let fingerprint = attrs.extract_fingerprint();
 
-                            let modified_at = (attrs.modified_at)
-                                .or_else(|| fingerprint.as_ref().map(|it| it.modified_at))
+                            let modified_at = fingerprint.as_ref().map(|it| it.modified_at)
                                 .and_then(|timestamp| Utc.timestamp_opt(timestamp, 0).single());
 
                             let node = Node {
@@ -1032,6 +1034,7 @@ impl Client {
                                 download_id: Some(node_id.to_string()),
                                 thumbnail_handle,
                                 preview_image_handle,
+                                attrs: attrs.other,
                             };
 
                             if let Some(parent) = nodes.get_mut(&file.parent) {
@@ -1280,6 +1283,21 @@ impl Client {
         reader: R,
         last_modified: LastModified,
     ) -> Result<String> {
+        self.upload_with_attributes(parent_handle, name, size, reader, last_modified, HashMap::new())
+            .await
+    }
+
+    /// Like `upload_by_handle`, with extra node attributes set from the
+    /// start, such as a description ("des") or tags ("t"). (BeeFile addition.)
+    pub async fn upload_with_attributes<R: AsyncRead>(
+        &self,
+        parent_handle: &str,
+        name: &str,
+        size: u64,
+        reader: R,
+        last_modified: LastModified,
+        extra: HashMap<String, String>,
+    ) -> Result<String> {
         let session = self
             .state
             .session
@@ -1388,8 +1406,10 @@ impl Client {
             NodeAttributes {
                 name: name.to_string(),
                 fingerprint: Some(fingerprint.serialize()),
-                modified_at: None,
-                other: HashMap::default(),
+                other: extra
+                    .into_iter()
+                    .map(|(key, value)| (key, json::Value::String(value)))
+                    .collect(),
             }
         };
 
@@ -1665,7 +1685,6 @@ impl Client {
         let file_attr = NodeAttributes {
             name: name.to_string(),
             fingerprint: None,
-            modified_at: None,
             other: HashMap::default(),
         };
 
@@ -1715,11 +1734,11 @@ impl Client {
                     NodeFingerprint::new(checksum, modified_at.timestamp()).serialize()
                 });
 
+            // BeeFile: keep description, tags, label, favourite and the rest.
             NodeAttributes {
                 name: name.to_string(),
                 fingerprint,
-                modified_at: None,
-                other: HashMap::default(),
+                other: node.attrs.clone(),
             }
         };
 
@@ -1750,6 +1769,60 @@ impl Client {
         }
 
         Ok(())
+    }
+
+    /// Change attributes of many nodes in one API round trip, keeping all
+    /// others (name and fingerprint included). For each node, `Some` sets a
+    /// key and `None` removes it. Returns one result per node. (BeeFile addition.)
+    pub async fn set_attributes(
+        &self,
+        changes: &[(&Node, HashMap<String, Option<String>>)],
+    ) -> Result<Vec<Result<()>>> {
+        let mut requests = Vec::with_capacity(changes.len());
+        for (node, updates) in changes {
+            let mut other = node.attrs.clone();
+            for (key, value) in updates {
+                match value {
+                    Some(value) => {
+                        other.insert(key.clone(), json::Value::String(value.clone()));
+                    }
+                    None => {
+                        other.remove(key);
+                    }
+                }
+            }
+            let fingerprint = (node.sparse_checksum.zip(node.modified_at))
+                .map(|(checksum, at)| NodeFingerprint::new(checksum, at.timestamp()).serialize());
+            let attributes = NodeAttributes {
+                name: node.name.clone(),
+                fingerprint,
+                other,
+            };
+            let buffer = attributes.pack_and_encrypt(&node.aes_key)?;
+            requests.push(Request::SetFileAttributes {
+                n: node.handle.clone().into(),
+                key: None,
+                attr: BASE64_URL_SAFE_NO_PAD.encode(&buffer),
+                i: utils::random_string(10),
+            });
+        }
+        let responses = self.send_requests(&requests).await?;
+        Ok(batch_results(&responses, requests.len()))
+    }
+
+    /// Move many nodes in one API round trip: (node, new parent handle).
+    /// Returns one result per move. (BeeFile addition.)
+    pub async fn move_nodes(&self, moves: &[(&Node, &str)]) -> Result<Vec<Result<()>>> {
+        let requests: Vec<Request> = moves
+            .iter()
+            .map(|(node, parent)| Request::Move {
+                n: node.handle.clone().into(),
+                t: parent.to_string().into(),
+                i: utils::random_string(10),
+            })
+            .collect();
+        let responses = self.send_requests(&requests).await?;
+        Ok(batch_results(&responses, requests.len()))
     }
 
     /// Moves a node to a different folder.
@@ -1897,8 +1970,7 @@ impl Client {
 
                     let fingerprint = attrs.extract_fingerprint();
 
-                    let modified_at = (attrs.modified_at)
-                        .or_else(|| fingerprint.as_ref().map(|it| it.modified_at))
+                    let modified_at = fingerprint.as_ref().map(|it| it.modified_at)
                         .and_then(|timestamp| Utc.timestamp_opt(timestamp, 0).single());
 
                     let attrs = EventNodeAttributes {
@@ -1908,6 +1980,7 @@ impl Client {
                         sparse_checksum: fingerprint.map(|it| it.checksum),
                         created_at: Some(Utc.timestamp_opt(event.ts, 0).unwrap()),
                         modified_at,
+                        attrs: attrs.other,
                     };
 
                     events.push(Event::NodeUpdated { attrs });
@@ -2002,8 +2075,7 @@ impl Client {
 
                     let fingerprint = attrs.extract_fingerprint();
 
-                    let modified_at = (attrs.modified_at)
-                        .or_else(|| fingerprint.as_ref().map(|it| it.modified_at))
+                    let modified_at = fingerprint.as_ref().map(|it| it.modified_at)
                         .and_then(|timestamp| Utc.timestamp_opt(timestamp, 0).single());
 
                     let attrs = EventNodeAttributes {
@@ -2013,6 +2085,7 @@ impl Client {
                         sparse_checksum: fingerprint.map(|it| it.checksum),
                         created_at: Some(Utc.timestamp_opt(event.ts, 0).unwrap()),
                         modified_at,
+                        attrs: attrs.other,
                     };
 
                     events.push(Event::NodeUpdated { attrs });
@@ -2146,8 +2219,7 @@ fn construct_event_node(
 
             let fingerprint = attrs.extract_fingerprint();
 
-            let modified_at = (attrs.modified_at)
-                .or_else(|| fingerprint.as_ref().map(|it| it.modified_at))
+            let modified_at = fingerprint.as_ref().map(|it| it.modified_at)
                 .and_then(|timestamp| Utc.timestamp_opt(timestamp, 0).single());
 
             Ok(Some(EventNode {
@@ -2166,6 +2238,7 @@ fn construct_event_node(
                 download_id: nodes.download_id.clone(),
                 thumbnail_handle,
                 preview_image_handle,
+                attrs: attrs.other,
             }))
         }
         NodeKind::Root => Ok(Some(EventNode {
@@ -2184,6 +2257,7 @@ fn construct_event_node(
             download_id: nodes.download_id.clone(),
             thumbnail_handle,
             preview_image_handle,
+            attrs: HashMap::default(),
         })),
         NodeKind::Inbox => Ok(Some(EventNode {
             name: String::from("Inbox"),
@@ -2201,6 +2275,7 @@ fn construct_event_node(
             download_id: nodes.download_id.clone(),
             thumbnail_handle,
             preview_image_handle,
+            attrs: HashMap::default(),
         })),
         NodeKind::Trash => Ok(Some(EventNode {
             name: String::from("Trash"),
@@ -2218,6 +2293,7 @@ fn construct_event_node(
             download_id: nodes.download_id.clone(),
             thumbnail_handle,
             preview_image_handle,
+            attrs: HashMap::default(),
         })),
         NodeKind::Unknown => Ok(None),
     }
@@ -2256,6 +2332,8 @@ pub struct EventNode {
     pub(crate) thumbnail_handle: Option<String>,
     /// The handle of the node's preview image.
     pub(crate) preview_image_handle: Option<String>,
+    /// Other attributes, as on `Node`. (BeeFile addition.)
+    pub(crate) attrs: HashMap<String, json::Value>,
 }
 
 impl EventNode {
@@ -2350,6 +2428,8 @@ pub struct EventNodeAttributes {
     pub(crate) created_at: Option<DateTime<Utc>>,
     /// The last modification date of the node.
     pub(crate) modified_at: Option<DateTime<Utc>>,
+    /// Other attributes, as on `Node`. (BeeFile addition.)
+    pub(crate) attrs: HashMap<String, json::Value>,
 }
 
 impl EventNodeAttributes {
@@ -2464,6 +2544,9 @@ pub struct Node {
     pub(crate) thumbnail_handle: Option<String>,
     /// The handle of the node's preview image.
     pub(crate) preview_image_handle: Option<String>,
+    /// Other attributes: description "des", tags "t", label "lbl", favourite "fav" and any others, kept as MEGA stores them. (BeeFile addition.)
+    #[serde(default)]
+    pub(crate) attrs: HashMap<String, json::Value>,
 }
 
 impl Node {
@@ -2473,6 +2556,25 @@ impl Node {
     }
 
     /// Returns the handle of the node.
+    /// The description set in MEGA's apps (attribute "des"). (BeeFile addition.)
+    pub fn description(&self) -> Option<&str> {
+        self.attrs.get("des").and_then(|value| value.as_str())
+    }
+
+    /// Tags set in MEGA's apps (attribute "t", comma separated). (BeeFile addition.)
+    pub fn tags(&self) -> Vec<String> {
+        self.attrs
+            .get("t")
+            .and_then(|value| value.as_str())
+            .map(|tags| {
+                tags.split(',')
+                    .filter(|tag| !tag.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn handle(&self) -> &str {
         self.handle.as_str()
     }
@@ -2717,6 +2819,7 @@ impl Nodes {
             download_id: node.download_id,
             thumbnail_handle: node.thumbnail_handle,
             preview_image_handle: node.preview_image_handle,
+            attrs: node.attrs,
         };
 
         // Add this node to its parent's children.
@@ -2757,6 +2860,7 @@ impl Nodes {
         node.sparse_checksum = attrs.sparse_checksum;
         node.created_at = attrs.created_at;
         node.modified_at = attrs.modified_at;
+        node.attrs = attrs.attrs;
     }
 
     pub(crate) fn delete_node(&mut self, handle: &str) {
@@ -2838,4 +2942,20 @@ pub struct UserInfo {
     pub birth_date: Option<NaiveDate>,
     /// The country code of the user.
     pub country_code: Option<String>,
+}
+
+/// One result per request of a batch. (BeeFile addition.)
+fn batch_results(responses: &[Response], expected: usize) -> Vec<Result<()>> {
+    let mut results: Vec<Result<()>> = responses
+        .iter()
+        .map(|response| match response {
+            Response::Error(ErrorCode::OK) => Ok(()),
+            Response::Error(code) => Err(Error::from(*code)),
+            _ => Ok(()),
+        })
+        .collect();
+    while results.len() < expected {
+        results.push(Err(Error::InvalidResponseType));
+    }
+    results
 }
