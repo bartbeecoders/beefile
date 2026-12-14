@@ -395,6 +395,9 @@ impl Mega {
         if report {
             self.end_progress();
         }
+        if progress.is_cancelled() {
+            return Err(crate::fsops::CANCELLED.into());
+        }
         result
     }
 
@@ -456,6 +459,9 @@ impl Mega {
                 .await
         });
         self.end_progress();
+        if progress.is_cancelled() {
+            return Err(crate::fsops::CANCELLED.into());
+        }
         result?;
         let mut message = format!(
             "Downloaded {total} {} from MEGA",
@@ -697,6 +703,9 @@ async fn fetch(
     dest: &Path,
     progress: &Arc<Progress>,
 ) -> Result<(), String> {
+    if progress.is_cancelled() {
+        return Err(crate::fsops::CANCELLED.into());
+    }
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -1019,8 +1028,25 @@ impl Progress {
         self.bytes_done.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Esc in the browser (`fsops::request_cancel`): the byte counter then
+    /// fails the read or write in flight, and no new file starts.
+    pub fn is_cancelled(&self) -> bool {
+        crate::fsops::cancel_requested()
+    }
+
+    fn check(&self) -> std::io::Result<()> {
+        if self.is_cancelled() {
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"))
+        } else {
+            Ok(())
+        }
+    }
+
     /// `Uploading 3 of 12 · 1.2 GB of 4.0 GB · 85.0 MB/s`
     pub fn text(&self) -> String {
+        if self.is_cancelled() {
+            return "Cancelling…".into();
+        }
         let files_total = self.files_total.load(Ordering::Relaxed);
         let files_done = self.files_done.load(Ordering::Relaxed);
         let done = self.bytes_done.load(Ordering::Relaxed);
@@ -1057,6 +1083,9 @@ impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Counted<T> {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(Err(err)) = self.progress.as_ref().map(|progress| progress.check()) {
+            return std::task::Poll::Ready(Err(err));
+        }
         let before = buf.filled().len();
         let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Some(progress) = &self.progress {
@@ -1073,6 +1102,9 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<T> {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Some(Err(err)) = self.progress.as_ref().map(|progress| progress.check()) {
+            return std::task::Poll::Ready(Err(err));
+        }
         let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
         if let (std::task::Poll::Ready(Ok(written)), Some(progress)) = (&poll, &self.progress) {
             progress.bytes_done.fetch_add(*written as u64, Ordering::Relaxed);
@@ -1186,11 +1218,17 @@ impl Mega {
         let since = self.version();
         let result = self.runtime.handle().block_on(async {
             for (path, name) in &roots {
+                if progress.is_cancelled() {
+                    break;
+                }
                 upload_tree(&client, parent.handle(), path, name, &progress).await?;
             }
             Ok::<(), String>(())
         });
         self.end_progress();
+        if progress.is_cancelled() {
+            return Err(crate::fsops::CANCELLED.into());
+        }
         result?;
         self.settle(since);
         let mut message = format!(
@@ -1734,6 +1772,9 @@ async fn upload_tree(
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            if progress.is_cancelled() {
+                break;
+            }
             Box::pin(upload_tree(client, &handle, &child, &child_name, progress)).await?;
         }
         return Ok(());
