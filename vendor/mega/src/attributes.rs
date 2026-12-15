@@ -12,7 +12,9 @@ use crate::Result;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct NodeAttributes {
     /// The name of the node.
-    #[serde(rename = "n")]
+    // BeeFile: some nodes made by other MEGA clients carry no name at all
+    // (`MEGA{}`). Requiring one made a whole file list read fail on them.
+    #[serde(rename = "n", default)]
     pub name: String,
     /// The encoded fingerprint for the node.
     #[serde(rename = "c", skip_serializing_if = "Option::is_none")]
@@ -33,7 +35,10 @@ impl NodeAttributes {
             cbc.decrypt_block_mut(chunk.into());
         }
 
-        assert_eq!(&buffer[..4], b"MEGA");
+        // BeeFile: an error, not a crash, for attributes that do not decrypt.
+        if buffer.get(..4) != Some(b"MEGA".as_slice()) {
+            return Err(crate::Error::InvalidResponseType);
+        }
 
         let len = buffer.iter().take_while(|it| **it != b'\0').count();
         let attrs = json::from_slice(&buffer[4..len])?;
@@ -59,5 +64,38 @@ impl NodeAttributes {
     pub(crate) fn extract_fingerprint(&self) -> Option<NodeFingerprint> {
         let checksum = self.fingerprint.as_deref()?;
         NodeFingerprint::deserialize(checksum)
+    }
+}
+
+#[cfg(test)]
+mod beefile_tests {
+    use super::*;
+
+    fn sealed(key: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+        let mut buffer = plain.to_vec();
+        buffer.extend(std::iter::repeat(0).take((16 - buffer.len() % 16) % 16));
+        let mut cbc = cbc::Encryptor::<Aes128>::new(key.into(), &<_>::default());
+        for chunk in buffer.chunks_exact_mut(16) {
+            cbc.encrypt_block_mut(chunk.into());
+        }
+        buffer
+    }
+
+    #[test]
+    fn a_node_without_a_name_reads_with_an_empty_one() {
+        let key = [7u8; 16];
+        let attrs = NodeAttributes::decrypt_and_unpack(&key, &mut sealed(&key, b"MEGA{}")).unwrap();
+        assert_eq!(attrs.name, "");
+        let attrs =
+            NodeAttributes::decrypt_and_unpack(&key, &mut sealed(&key, br#"MEGA{"n":"a.jpg","lbl":1}"#)).unwrap();
+        assert_eq!(attrs.name, "a.jpg");
+    }
+
+    #[test]
+    fn attributes_that_do_not_decrypt_are_an_error() {
+        let key = [7u8; 16];
+        let mut wrong = sealed(&[8u8; 16], b"MEGA{}");
+        assert!(NodeAttributes::decrypt_and_unpack(&key, &mut wrong).is_err());
+        assert!(NodeAttributes::decrypt_and_unpack(&key, &mut []).is_err());
     }
 }

@@ -57,14 +57,17 @@ impl NodeFingerprint {
     }
 
     pub fn serialize(&self) -> String {
-        let mut buffer = vec![0u8; 16 + 8];
+        let mut buffer = vec![0u8; 16 + 1 + 8];
 
         buffer[..16].copy_from_slice(&self.checksum);
 
+        // A length byte at 16, then the mtime little-endian from 17 on.
+        // (BeeFile fix: the bytes used to start at 16, so the length byte
+        // overwrote the lowest one and the mtime came out divided by 256.)
         let mut value = self.modified_at;
         let mut byte_count: u8 = 0;
         while value > 0 {
-            buffer[16 + usize::from(byte_count)] = u8::try_from(value & 0xFF).unwrap();
+            buffer[17 + usize::from(byte_count)] = u8::try_from(value & 0xFF).unwrap();
             value >>= 8;
             byte_count += 1;
         }
@@ -283,4 +286,26 @@ pub async fn compute_condensed_mac<R: AsyncRead>(
     }
 
     Ok(final_mac_data[..8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mtime_survives_a_round_trip() {
+        for mtime in [0, 1, 255, 256, 1_285_563_674, 1_797_184_668, i64::MAX] {
+            let fingerprint = NodeFingerprint::new([7; 16], mtime);
+            let back = NodeFingerprint::deserialize(&fingerprint.serialize()).unwrap();
+            assert_eq!(back, fingerprint, "mtime {mtime}");
+        }
+    }
+
+    #[test]
+    fn mtime_is_a_length_byte_then_little_endian() {
+        // MEGA's layout: 16 checksum bytes, a byte count, then the bytes.
+        let encoded = NodeFingerprint::new([0; 16], 0x0102_0304).serialize();
+        let bytes = BASE64_URL_SAFE_NO_PAD.decode(encoded).unwrap();
+        assert_eq!(&bytes[16..], &[4, 0x04, 0x03, 0x02, 0x01]);
+    }
 }

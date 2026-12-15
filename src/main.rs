@@ -1,11 +1,14 @@
 mod browser;
 mod cloud;
+mod crypt;
 mod format;
 mod mcp;
 mod media;
 mod fsops;
 mod model;
 mod openers;
+mod player;
+mod playerview;
 mod preview;
 mod props;
 mod theme;
