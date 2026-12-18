@@ -28,6 +28,8 @@ kamadak-exif = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp", "tiff"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+# Scrambled MEGA names (src/names.rs): the key comes from the password.
+scrypt = { version = "0.11", default-features = false }
 age = "0.11"
 
 [dev-dependencies]

@@ -23,6 +23,7 @@ use tokio::sync::RwLock;
 use tokio_util::compat::TokioAsyncWriteCompatExt;
 
 use crate::model::{Entry, Kind};
+use crate::names::{self, NameKey};
 
 pub const ROOT: &str = "mega:";
 
@@ -98,6 +99,13 @@ struct Shared {
     /// Folders and files made by this process that the change feed may not
     /// have brought into the tree yet: path → handle.
     made: Mutex<HashMap<PathBuf, String>>,
+    /// The key that reads and writes scrambled names, once derived.
+    names: Mutex<Option<Arc<NameKey>>>,
+    /// Deriving it was tried with the password saved then.
+    names_tried: AtomicBool,
+    /// The key is in the keyring (it came from there, or was put there).
+    names_kept: AtomicBool,
+    names_bytes: Mutex<Option<[u8; 32]>>,
 }
 
 impl Shared {
@@ -154,6 +162,10 @@ impl Mega {
             manual_reload: Mutex::new(None),
             blocked: AtomicBool::new(false),
             made: Mutex::new(HashMap::new()),
+            names: Mutex::new(None),
+            names_tried: AtomicBool::new(false),
+            names_kept: AtomicBool::new(false),
+            names_bytes: Mutex::new(None),
         });
         (Self { runtime, shared }, rx)
     }
@@ -568,7 +580,7 @@ async fn finish_connect(shared: Arc<Shared>, client: mega::Client) {
             )))
         }
     };
-    *shared.nodes.write().await = Some(nodes);
+    install_tree(&shared, nodes).await;
     save_cache(&shared, true).await;
     *shared.client.lock().unwrap() = Some(Arc::clone(&client));
     let stop = Arc::new(AtomicBool::new(false));
@@ -614,7 +626,11 @@ async fn follow_changes(shared: Arc<Shared>, client: Arc<mega::Client>, stop: Ar
                 let applied = {
                     let mut guard = shared.nodes.write().await;
                     match guard.as_mut() {
-                        Some(nodes) => nodes.apply_events(batch).is_ok(),
+                        Some(nodes) => {
+                            let applied = nodes.apply_events(batch).is_ok();
+                            read_names(&shared, nodes);
+                            applied
+                        }
                         None => return,
                     }
                 };
@@ -685,10 +701,10 @@ fn fatal(err: &mega::Error) -> Option<String> {
 }
 
 /// Read the whole tree again. False when MEGA did not answer with one.
-async fn reload_tree(shared: &Shared, client: &mega::Client) -> bool {
+async fn reload_tree(shared: &Arc<Shared>, client: &mega::Client) -> bool {
     match client.fetch_own_nodes().await {
         Ok(nodes) => {
-            *shared.nodes.write().await = Some(nodes);
+            install_tree(shared, nodes).await;
             shared.bump();
             true
         }
@@ -699,6 +715,272 @@ async fn reload_tree(shared: &Shared, client: &mega::Client) -> bool {
             }
             false
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scrambled names (see names.rs)
+
+/// Put a freshly read tree in place, with its scrambled names read. The key
+/// is derived first when the tree or the setting needs it.
+async fn install_tree(shared: &Arc<Shared>, mut nodes: mega::Nodes) {
+    let needs_key = names::scramble_on()
+        || nodes.iter().any(|node| names::is_scrambled(node.stored_name()));
+    if needs_key && shared.names.lock().unwrap().is_none() {
+        let shared = Arc::clone(shared);
+        let _ = tokio::task::spawn_blocking(move || load_name_key(&shared)).await;
+    }
+    read_names(shared, &mut nodes);
+    let opened = any_opened(&nodes);
+    *shared.nodes.write().await = Some(nodes);
+    if opened {
+        let shared = Arc::clone(shared);
+        let _ = tokio::task::spawn_blocking(move || keep_name_key(&shared)).await;
+    }
+}
+
+/// Some scrambled name was read: the key is the right one.
+fn any_opened(nodes: &mega::Nodes) -> bool {
+    nodes.iter().any(|node| node.name() != node.stored_name())
+}
+
+/// Give scrambled names that are not read yet their real name.
+fn read_names(shared: &Shared, nodes: &mut mega::Nodes) {
+    let Some(key) = shared.names.lock().unwrap().clone() else {
+        return;
+    };
+    nodes.read_names(|stored| key.open(stored));
+}
+
+/// The name key in the keyring, base64.
+const NAMES_KEY: &str = "mega-names";
+
+/// The name key: the one kept in the keyring, else derived from the saved
+/// password. Tried once until `names_tried` is reset. Blocking, and slow
+/// when it derives.
+fn load_name_key(shared: &Shared) -> Option<Arc<NameKey>> {
+    use base64::prelude::{Engine, BASE64_STANDARD};
+    let loaded = shared.names.lock().unwrap().clone();
+    if loaded.is_some() {
+        return loaded;
+    }
+    if shared.names_tried.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    let kept = keyring_get(NAMES_KEY)
+        .and_then(|text| BASE64_STANDARD.decode(text.trim()).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+    let bytes = match kept {
+        Some(bytes) => {
+            shared.names_kept.store(true, Ordering::Relaxed);
+            Some(bytes)
+        }
+        None => crate::crypt::saved_password().and_then(|password| NameKey::derive(&password).ok()),
+    };
+    let key = bytes.map(|bytes| Arc::new(NameKey::new(&bytes)));
+    *shared.names.lock().unwrap() = key.clone();
+    *shared.names_bytes.lock().unwrap() = bytes;
+    key
+}
+
+/// Put a derived key in the keyring once it proved right (it read a name)
+/// or is about to scramble one, so a later password change keeps it.
+fn keep_name_key(shared: &Shared) {
+    use base64::prelude::{Engine, BASE64_STANDARD};
+    if shared.names_kept.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(bytes) = *shared.names_bytes.lock().unwrap() else {
+        return;
+    };
+    match keyring_put(NAMES_KEY, "BeeFile MEGA name key", &BASE64_STANDARD.encode(bytes)) {
+        Ok(()) => shared.names_kept.store(true, Ordering::Relaxed),
+        Err(err) => eprintln!("beefile: could not keep the MEGA name key: {err}"),
+    }
+}
+
+/// No saved password, so no key to scramble with.
+const NO_NAME_KEY: &str = "Scrambling MEGA names needs the encryption password saved in the keyring. \
+                           Turn scrambling on again from the MEGA menu to choose one.";
+
+/// The key to scramble new names with, while scrambling is on.
+type Namer = Option<Arc<NameKey>>;
+
+/// The name to store on MEGA for `name`.
+fn stored(namer: &Namer, name: &str) -> Result<String, String> {
+    let Some(key) = namer else {
+        return Ok(name.to_string());
+    };
+    if name.len() > names::MAX_NAME {
+        return Err(format!(
+            "{name}: too long to scramble (at most {} bytes)",
+            names::MAX_NAME
+        ));
+    }
+    key.seal(name)
+}
+
+impl Mega {
+    /// A password was saved. Unless a name key is kept already, derive one
+    /// from it and read every name again with it. Runs in the background.
+    pub fn refresh_names(&self) {
+        if self.shared.names_kept.load(Ordering::Relaxed) {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        self.runtime.spawn(async move {
+            *shared.names.lock().unwrap() = None;
+            shared.names_tried.store(false, Ordering::Relaxed);
+            let loader = Arc::clone(&shared);
+            let _ = tokio::task::spawn_blocking(move || load_name_key(&loader)).await;
+            let opened = {
+                let mut guard = shared.nodes.write().await;
+                match guard.as_mut() {
+                    Some(nodes) => {
+                        nodes.forget_names();
+                        read_names(&shared, nodes);
+                        any_opened(nodes)
+                    }
+                    None => false,
+                }
+            };
+            if opened {
+                let keeper = Arc::clone(&shared);
+                let _ = tokio::task::spawn_blocking(move || keep_name_key(&keeper)).await;
+            }
+            shared.bump();
+        });
+    }
+
+    /// The key to use for a name written now. `force`: scramble even with
+    /// the setting off (renaming a name that is scrambled already).
+    /// Blocking: may derive the key.
+    fn namer(&self, force: bool) -> Result<Namer, String> {
+        if !force && !names::scramble_on() {
+            return Ok(None);
+        }
+        // Take the key out first: load_name_key locks `names` itself, and a
+        // guard kept alive across it would never be released.
+        let loaded = self.shared.names.lock().unwrap().clone();
+        let key = match loaded {
+            Some(key) => Some(key),
+            None => {
+                self.shared.names_tried.store(false, Ordering::Relaxed);
+                load_name_key(&self.shared)
+            }
+        };
+        let key = key.ok_or_else(|| NO_NAME_KEY.to_string())?;
+        keep_name_key(&self.shared);
+        Ok(Some(key))
+    }
+
+    /// Scramble (or unscramble) the names of these items and of everything
+    /// in them on MEGA, 25 per API call. Names already as asked are left.
+    /// Blocking.
+    pub fn set_scrambled(&self, paths: &[PathBuf], scramble: bool) -> Result<String, String> {
+        let client = self.client()?;
+        let key = if scramble {
+            self.namer(true)?
+        } else {
+            self.shared.names.lock().unwrap().clone()
+        };
+        let mut todo: Vec<(mega::Node, String)> = Vec::new();
+        let mut unreadable = 0usize;
+        {
+            let guard = self.shared.nodes.blocking_read();
+            let nodes = guard.as_ref().ok_or("MEGA is not connected")?;
+            let mut stack: Vec<&mega::Node> = Vec::new();
+            for path in paths {
+                if is_root(path) {
+                    return Err("Choose folders or files inside MEGA, not the whole drive".into());
+                }
+                stack.push(resolve(nodes, path).ok_or_else(|| format!("Not on MEGA: {}", path.display()))?);
+            }
+            let mut seen = HashSet::new();
+            while let Some(node) = stack.pop() {
+                if !seen.insert(node.handle().to_string()) {
+                    continue;
+                }
+                stack.extend(children(nodes, node));
+                let is_scrambled = names::is_scrambled(node.stored_name());
+                let readable = node.name() != node.stored_name();
+                if scramble && !is_scrambled {
+                    let name = stored(&key, node.name())?;
+                    todo.push((node.clone(), name));
+                } else if !scramble && is_scrambled {
+                    if readable {
+                        todo.push((node.clone(), node.name().to_string()));
+                    } else {
+                        unreadable += 1;
+                    }
+                }
+            }
+        }
+        let verb = if scramble { "Scrambling" } else { "Unscrambling" };
+        let progress = Progress::new(verb, todo.len() as u64, 0);
+        self.start_progress(&progress);
+        let since = self.version();
+        let mut done = 0usize;
+        let mut failed = Vec::new();
+        let mut error = None;
+        for (index, chunk) in todo.chunks(25).enumerate() {
+            if progress.is_cancelled() {
+                break;
+            }
+            if index > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let renames: Vec<(&mega::Node, String)> =
+                chunk.iter().map(|(node, name)| (node, name.clone())).collect();
+            match self.runtime.handle().block_on(client.rename_nodes(&renames)) {
+                Ok(results) => {
+                    for ((node, _), result) in chunk.iter().zip(results) {
+                        match result {
+                            Ok(()) => done += 1,
+                            Err(err) => failed.push(format!("{}: {}", node.name(), describe(&err))),
+                        }
+                        progress.file_done();
+                    }
+                }
+                Err(err) => {
+                    if is_blocked(&err) {
+                        self.shared.blocked.store(true, Ordering::Relaxed);
+                    }
+                    error = Some(format!("{verb} names: {}", describe(&err)));
+                    break;
+                }
+            }
+            // Stop when MEGA refuses everything: more calls would not help.
+            if failed.len() >= 5 && done == 0 {
+                break;
+            }
+        }
+        self.end_progress();
+        if done > 0 {
+            self.settle(since);
+        }
+        if let Some(error) = error {
+            return Err(if done > 0 { format!("{error} (after {done})") } else { error });
+        }
+        if progress.is_cancelled() {
+            return Err(crate::fsops::CANCELLED.into());
+        }
+        let mut message = match (scramble, done) {
+            (_, 0) if failed.is_empty() && unreadable == 0 => {
+                format!("Nothing to {}", if scramble { "scramble" } else { "unscramble" })
+            }
+            (true, n) => format!("Scrambled {n} {} on MEGA", if n == 1 { "name" } else { "names" }),
+            (false, n) => format!("Unscrambled {n} {} on MEGA", if n == 1 { "name" } else { "names" }),
+        };
+        if unreadable > 0 {
+            message.push_str(&format!(
+                ", {unreadable} left: they do not open with the saved password"
+            ));
+        }
+        if !failed.is_empty() {
+            message.push_str(&format!(", {} failed: {}", failed.len(), failed.join("; ")));
+        }
+        Ok(message)
     }
 }
 
@@ -1030,7 +1312,7 @@ async fn resume_with_cache(shared: Arc<Shared>, client: mega::Client, nodes: meg
         return finish_connect(shared, client).await;
     }
     let client = Arc::new(client);
-    *shared.nodes.write().await = Some(nodes);
+    install_tree(&shared, nodes).await;
     *shared.client.lock().unwrap() = Some(Arc::clone(&client));
     let stop = Arc::new(AtomicBool::new(false));
     *shared.stop.lock().unwrap() = Arc::clone(&stop);
@@ -1258,6 +1540,10 @@ impl Progress {
         if files_total > 1 {
             text.push_str(&format!(" {} of {files_total}", (files_done + 1).min(files_total)));
         }
+        if total == 0 {
+            // Renames: there are no bytes to count.
+            return text;
+        }
         text.push_str(&format!(
             "  ·  {} of {}",
             crate::format::format_size(done),
@@ -1410,6 +1696,7 @@ impl Mega {
             .iter()
             .map(|(path, _)| local_totals(path))
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let namer = self.namer(false)?;
         let progress = Progress::new("Uploading", files, bytes);
         self.start_progress(&progress);
         let since = self.version();
@@ -1418,7 +1705,7 @@ impl Mega {
                 if progress.is_cancelled() {
                     break;
                 }
-                upload_tree(&client, parent.handle(), path, name, &progress).await?;
+                upload_tree(&client, &namer, parent.handle(), path, name, &progress).await?;
             }
             Ok::<(), String>(())
         });
@@ -1444,10 +1731,11 @@ impl Mega {
         if self.child_names(dir).contains(name) {
             return Err(format!("{name} already exists"));
         }
+        let stored_name = stored(&self.namer(false)?, name)?;
         let since = self.version();
         self.runtime
             .handle()
-            .block_on(client.create_folder_by_handle(parent.handle(), name))
+            .block_on(client.create_folder_by_handle(parent.handle(), &stored_name))
             .map_err(|err| format!("Creating {name}: {}", describe(&err)))?;
         self.settle(since);
         Ok(())
@@ -1460,12 +1748,13 @@ impl Mega {
         if self.child_names(dir).contains(name) {
             return Err(format!("{name} already exists"));
         }
+        let stored_name = stored(&self.namer(false)?, name)?;
         let since = self.version();
         self.runtime
             .handle()
             .block_on(client.upload_by_handle(
                 parent.handle(),
-                name,
+                &stored_name,
                 0,
                 futures_util_empty(),
                 mega::LastModified::Now,
@@ -1482,10 +1771,12 @@ impl Mega {
         if self.child_names(&dir).contains(name) {
             return Err(format!("{name} already exists"));
         }
+        // A scrambled name stays scrambled.
+        let stored_name = stored(&self.namer(names::is_scrambled(node.stored_name()))?, name)?;
         let since = self.version();
         self.runtime
             .handle()
-            .block_on(client.rename_node(&node, name))
+            .block_on(client.rename_node(&node, &stored_name))
             .map_err(|err| format!("Renaming: {}", describe(&err)))?;
         self.settle(since);
         Ok(())
@@ -1774,6 +2065,7 @@ impl Mega {
             return Err(format!("Not a MEGA path: {}", path.display()));
         }
         let client = self.client()?;
+        let namer = self.namer(false)?;
         let mut current = root();
         let mut handle = self
             .folder_handle(&current)
@@ -1790,7 +2082,7 @@ impl Mega {
                     let made = self
                         .runtime
                         .handle()
-                        .block_on(client.create_folder_by_handle(&handle, &name))
+                        .block_on(client.create_folder_by_handle(&handle, &stored(&namer, &name)?))
                         .map_err(|err| format!("Creating {}: {}", next.display(), describe(&err)))?;
                     self.shared.made.lock().unwrap().insert(next.clone(), made.clone());
                     made
@@ -1824,6 +2116,7 @@ impl Mega {
             return Ok(Uploaded::Exists);
         }
         let client = self.client()?;
+        let stored_name = stored(&self.namer(false)?, &name)?;
         let extra: HashMap<String, String> = metadata_updates(description, tags)
             .into_iter()
             .filter_map(|(key, value)| value.map(|value| (key, value)))
@@ -1849,7 +2142,7 @@ impl Mega {
                 progress: Some(Arc::clone(&progress)),
             };
             client
-                .upload_with_attributes(&parent, &name, meta.len(), reader.compat(), modified, extra)
+                .upload_with_attributes(&parent, &stored_name, meta.len(), reader.compat(), modified, extra)
                 .await
                 .map_err(|err| format!("Uploading {name}: {}", describe(&err)))
         })?;
@@ -1943,6 +2236,7 @@ fn local_totals(path: &Path) -> (u64, u64) {
 /// Upload a file, or a folder and everything in it.
 async fn upload_tree(
     client: &mega::Client,
+    namer: &Namer,
     parent: &str,
     path: &Path,
     name: &str,
@@ -1954,7 +2248,7 @@ async fn upload_tree(
         .map_err(|err| format!("{}: {err}", path.display()))?;
     if meta.is_dir() {
         let handle = client
-            .create_folder_by_handle(parent, name)
+            .create_folder_by_handle(parent, &stored(namer, name)?)
             .await
             .map_err(|err| format!("Creating {name} on MEGA: {}", describe(&err)))?;
         let mut entries = tokio::fs::read_dir(path)
@@ -1972,7 +2266,7 @@ async fn upload_tree(
             if progress.is_cancelled() {
                 break;
             }
-            Box::pin(upload_tree(client, &handle, &child, &child_name, progress)).await?;
+            Box::pin(upload_tree(client, namer, &handle, &child, &child_name, progress)).await?;
         }
         return Ok(());
     }
@@ -1995,7 +2289,7 @@ async fn upload_tree(
         progress: Some(Arc::clone(progress)),
     };
     client
-        .upload_by_handle(parent, name, meta.len(), reader.compat(), modified)
+        .upload_by_handle(parent, &stored(namer, name)?, meta.len(), reader.compat(), modified)
         .await
         .map_err(|err| format!("Uploading {name}: {}", describe(&err)))?;
     progress.files_done.fetch_add(1, Ordering::Relaxed);

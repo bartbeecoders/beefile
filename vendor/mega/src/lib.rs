@@ -730,6 +730,7 @@ impl Client {
 
                     let node = Node {
                         name: attrs.name,
+                        display: None,
                         handle: file.handle.clone(),
                         owner: file.user.clone(),
                         size: file.sz.unwrap_or(0),
@@ -763,6 +764,7 @@ impl Client {
                 NodeKind::Root => {
                     let node = Node {
                         name: String::from("Root"),
+                        display: None,
                         handle: file.handle.clone(),
                         owner: file.user.clone(),
                         size: file.sz.unwrap_or(0),
@@ -791,6 +793,7 @@ impl Client {
                 NodeKind::Inbox => {
                     let node = Node {
                         name: String::from("Inbox"),
+                        display: None,
                         handle: file.handle.clone(),
                         owner: file.user.clone(),
                         size: file.sz.unwrap_or(0),
@@ -819,6 +822,7 @@ impl Client {
                 NodeKind::Trash => {
                     let node = Node {
                         name: String::from("Trash"),
+                        display: None,
                         handle: file.handle.clone(),
                         owner: file.user.clone(),
                         size: file.sz.unwrap_or(0),
@@ -946,6 +950,7 @@ impl Client {
 
                 let node = Node {
                     name: attrs.name,
+                    display: None,
                     handle: node_id.to_string(),
                     owner: String::default(),
                     size: file.size,
@@ -1069,6 +1074,7 @@ impl Client {
 
                             let node = Node {
                                 name: attrs.name,
+                                display: None,
                                 handle: file.handle.clone(),
                                 owner: file.user.clone(),
                                 size: file.sz.unwrap_or(0),
@@ -1892,6 +1898,30 @@ impl Client {
         Ok(batch_results(&responses, requests.len()))
     }
 
+    /// Rename many nodes in one API round trip, keeping their other
+    /// attributes. Returns one result per node. (BeeFile addition.)
+    pub async fn rename_nodes(&self, renames: &[(&Node, String)]) -> Result<Vec<Result<()>>> {
+        let mut requests = Vec::with_capacity(renames.len());
+        for (node, name) in renames {
+            let fingerprint = (node.sparse_checksum.zip(node.modified_at))
+                .map(|(checksum, at)| NodeFingerprint::new(checksum, at.timestamp()).serialize());
+            let attributes = NodeAttributes {
+                name: name.clone(),
+                fingerprint,
+                other: node.attrs.clone(),
+            };
+            let buffer = attributes.pack_and_encrypt(&node.aes_key)?;
+            requests.push(Request::SetFileAttributes {
+                n: node.handle.clone().into(),
+                key: None,
+                attr: BASE64_URL_SAFE_NO_PAD.encode(&buffer),
+                i: utils::random_string(10),
+            });
+        }
+        let responses = self.send_requests(&requests).await?;
+        Ok(batch_results(&responses, requests.len()))
+    }
+
     /// Move many nodes in one API round trip: (node, new parent handle).
     /// Returns one result per move. (BeeFile addition.)
     pub async fn move_nodes(&self, moves: &[(&Node, &str)]) -> Result<Vec<Result<()>>> {
@@ -2599,8 +2629,12 @@ impl EventBatch {
 // tree; Serialize/Deserialize, so the tree can be cached between runs.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Node {
-    /// The name of the node.
+    /// The name of the node, as MEGA stores it.
     pub(crate) name: String,
+    /// The name to show instead, when the stored one is scrambled and
+    /// could be read. Never cached, never sent to MEGA. (BeeFile addition.)
+    #[serde(skip)]
+    pub(crate) display: Option<String>,
     /// The handle of the node.
     pub(crate) handle: String,
     /// The user handle of the owner of the node.
@@ -2639,6 +2673,11 @@ pub struct Node {
 impl Node {
     /// Returns the name of the node.
     pub fn name(&self) -> &str {
+        self.display.as_deref().unwrap_or(self.name.as_str())
+    }
+
+    /// The name as MEGA stores it, scrambled or not. (BeeFile addition.)
+    pub fn stored_name(&self) -> &str {
         self.name.as_str()
     }
 
@@ -2783,6 +2822,25 @@ impl Nodes {
         }
     }
 
+    /// Give names a display form: `read` gets each stored name not read
+    /// yet and returns the name to show, or None to show it as stored.
+    /// (BeeFile addition.)
+    pub fn read_names(&mut self, read: impl Fn(&str) -> Option<String>) {
+        for node in self.nodes.values_mut() {
+            if node.display.is_none() {
+                node.display = read(&node.name);
+            }
+        }
+    }
+
+    /// Drop every display name, to read them again with another key.
+    /// (BeeFile addition.)
+    pub fn forget_names(&mut self) {
+        for node in self.nodes.values_mut() {
+            node.display = None;
+        }
+    }
+
     /// Returns the number of nodes in this collection.
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -2810,14 +2868,14 @@ impl Nodes {
         let path = path.strip_prefix('/').unwrap_or(path);
 
         let Some((root, path)) = path.split_once('/') else {
-            return self.roots().find(|node| node.name == path);
+            return self.roots().find(|node| node.name() == path);
         };
 
-        let root = self.roots().find(|node| node.name == root)?;
+        let root = self.roots().find(|node| node.name() == root)?;
         path.split('/').fold(Some(root), |node, name| {
             node?.children.iter().find_map(|handle| {
                 let found = self.get_node_by_handle(handle)?;
-                (found.name == name).then_some(found)
+                (found.name() == name).then_some(found)
             })
         })
     }
@@ -2909,6 +2967,7 @@ impl Nodes {
 
         let new_node = Node {
             name: node.name,
+            display: None,
             handle: node.handle,
             owner: node.owner,
             size: node.size,
@@ -2963,6 +3022,7 @@ impl Nodes {
         };
 
         node.name = attrs.name;
+        node.display = None;
         node.owner = attrs.owner;
         node.sparse_checksum = attrs.sparse_checksum;
         node.created_at = attrs.created_at;
@@ -3085,6 +3145,7 @@ mod beefile_event_tests {
     fn node(handle: &str, parent: Option<&str>, kind: NodeKind) -> Node {
         Node {
             name: handle.to_string(),
+            display: None,
             handle: handle.to_string(),
             owner: "me".into(),
             size: 0,
