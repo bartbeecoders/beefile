@@ -30,6 +30,7 @@ mod sessions;
 mod utils;
 
 pub use crate::error::{Error, ErrorCode, Result};
+pub use crate::http::{Gate, GatedHttp};
 pub use crate::fingerprint::{compute_condensed_mac, compute_sparse_checksum};
 pub use crate::protocol::commands::{FileNode, NodeKind};
 pub use crate::sessions::SessionInfo;

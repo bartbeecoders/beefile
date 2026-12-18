@@ -75,3 +75,52 @@ pub trait HttpClient: Send + Sync {
         content_length: Option<u64>,
     ) -> Result<Pin<Box<dyn AsyncRead + Send>>>;
 }
+
+/// Decides whether a request may go out now: `Err` with the reason refuses it.
+pub type Gate = std::sync::Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>;
+
+/// An HTTP client that asks a gate before every request, and sends nothing
+/// when it refuses, not even a DNS lookup. (BeeFile addition: MEGA only
+/// through the VPN.)
+pub struct GatedHttp<T> {
+    inner: T,
+    gate: Gate,
+}
+
+impl<T> GatedHttp<T> {
+    pub fn new(inner: T, gate: Gate) -> Self {
+        Self { inner, gate }
+    }
+
+    fn check(&self) -> Result<()> {
+        (self.gate)().map_err(crate::Error::Refused)
+    }
+}
+
+#[async_trait]
+impl<T: HttpClient> HttpClient for GatedHttp<T> {
+    async fn send_requests(
+        &self,
+        state: &ClientState,
+        requests: &[Request],
+        query_params: &[(&str, &str)],
+    ) -> Result<Vec<Response>> {
+        self.check()?;
+        self.inner.send_requests(state, requests, query_params).await
+    }
+
+    async fn get(&self, url: Url) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
+        self.check()?;
+        self.inner.get(url).await
+    }
+
+    async fn post(
+        &self,
+        url: Url,
+        body: Pin<Box<dyn AsyncRead + Send + Sync>>,
+        content_length: Option<u64>,
+    ) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
+        self.check()?;
+        self.inner.post(url, body, content_length).await
+    }
+}

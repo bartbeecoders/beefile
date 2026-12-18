@@ -14,6 +14,7 @@ mod preview;
 mod props;
 mod theme;
 mod usage;
+mod vpn;
 mod version;
 
 use std::path::PathBuf;

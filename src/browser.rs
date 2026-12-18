@@ -20,6 +20,7 @@ use crate::format::{self, Crumb};
 use crate::fsops::{self, Place};
 use crate::model::{self, Kind, Listing, SortKey};
 use crate::names;
+use crate::vpn;
 use crate::openers;
 use crate::player::{self, ByteSource, Media, SourceFactory};
 use crate::playerview::{PlayerEvent, PlayerView};
@@ -479,6 +480,8 @@ pub struct Browser {
     mega: Arc<Mega>,
     /// New names on MEGA are scrambled (names.rs).
     scramble_names: bool,
+    /// MEGA only through Mullvad VPN (vpn.rs).
+    mega_vpn: bool,
     /// Last MEGA status seen, to report a change once.
     mega_seen: cloud::Status,
     /// Set when MEGA has no saved session: the next render asks for a login.
@@ -618,6 +621,7 @@ impl Browser {
             divider_drag: None,
             mega: Arc::new(mega),
             scramble_names: names::scramble_on(),
+            mega_vpn: vpn::enabled(),
             mega_seen: cloud::Status::Off { saved: false },
             pending_mega_login: false,
             mega_login: None,
@@ -3672,6 +3676,46 @@ impl Browser {
                 },
             )),
         }
+        .child(menu_action(
+            "mega-vpn-setting",
+            if self.mega_vpn {
+                "✓ MEGA only through Mullvad VPN".to_string()
+            } else {
+                "MEGA only through Mullvad VPN".to_string()
+            },
+            c.select,
+            cx,
+            |this, _window, cx| {
+                this.menu = None;
+                this.toggle_mega_vpn(cx);
+            },
+        ))
+    }
+
+    /// Send MEGA's traffic only through Mullvad, or the usual way again.
+    /// A connected MEGA switches at once: a new client, the same session.
+    fn toggle_mega_vpn(&mut self, cx: &mut Context<Self>) {
+        let on = !self.mega_vpn;
+        if let Err(err) = vpn::set_enabled(on) {
+            self.error = Some(format!("Could not save the setting: {err}"));
+            cx.notify();
+            return;
+        }
+        self.mega_vpn = on;
+        self.error = None;
+        let connected = matches!(
+            self.mega.status(),
+            cloud::Status::Ready | cloud::Status::Loading | cloud::Status::Connecting
+        );
+        self.note = Some(match (on, connected) {
+            (true, true) => "MEGA now goes only through Mullvad VPN. Connecting Mullvad if needed…".into(),
+            (true, false) => "MEGA will go only through Mullvad VPN. BeeFile connects Mullvad when it connects to MEGA.".into(),
+            (false, _) => "MEGA traffic goes the usual way again. Mullvad stays as it is.".into(),
+        });
+        if connected {
+            self.mega.renew_client();
+        }
+        cx.notify();
     }
 
     fn show_properties(&mut self, _: &ShowProperties, window: &mut Window, cx: &mut Context<Self>) {

@@ -106,6 +106,8 @@ struct Shared {
     /// The key is in the keyring (it came from there, or was put there).
     names_kept: AtomicBool,
     names_bytes: Mutex<Option<[u8; 32]>>,
+    /// Folders in `made` that were given a scrambled name.
+    made_scrambled: Mutex<HashSet<PathBuf>>,
 }
 
 impl Shared {
@@ -166,6 +168,7 @@ impl Mega {
             names_tried: AtomicBool::new(false),
             names_kept: AtomicBool::new(false),
             names_bytes: Mutex::new(None),
+            made_scrambled: Mutex::new(HashSet::new()),
         });
         (Self { runtime, shared }, rx)
     }
@@ -211,7 +214,7 @@ impl Mega {
         self.shared.set_status(Status::Connecting);
         let shared = Arc::clone(&self.shared);
         self.runtime.spawn(async move {
-            let mut client = match new_client() {
+            let mut client = match make_client().await {
                 Ok(client) => client,
                 Err(err) => return shared.set_status(Status::Failed(err)),
             };
@@ -256,7 +259,7 @@ impl Mega {
         self.shared.set_status(Status::Connecting);
         let shared = Arc::clone(&self.shared);
         self.runtime.spawn(async move {
-            let mut client = match new_client() {
+            let mut client = match make_client().await {
                 Ok(client) => client,
                 Err(err) => return shared.set_status(Status::Failed(err)),
             };
@@ -309,6 +312,48 @@ impl Mega {
                 }
             }
             shared.set_status(Status::Off { saved: false });
+        });
+    }
+
+    /// The VPN option changed: make a new client for the saved session, so
+    /// the next requests go the new way, and follow the change feed with it.
+    /// One request to MEGA (resuming the session). The tree stays.
+    pub fn renew_client(&self) {
+        let Some(old) = self.shared.client.lock().unwrap().clone() else {
+            return;
+        };
+        if self.refuse_when_blocked() {
+            return;
+        }
+        self.shared.stop.lock().unwrap().store(true, Ordering::Relaxed);
+        self.shared.set_status(Status::Connecting);
+        let shared = Arc::clone(&self.shared);
+        self.runtime.spawn(async move {
+            let session = match old.serialize_session().await {
+                Ok(session) => session,
+                Err(err) => return shared.set_status(Status::Failed(describe(&err))),
+            };
+            drop(old);
+            *shared.client.lock().unwrap() = None;
+            let mut client = match make_client().await {
+                Ok(client) => client,
+                Err(err) => return shared.set_status(Status::Failed(err)),
+            };
+            if let Err(err) = client.resume_session(&session).await {
+                if is_blocked(&err) {
+                    shared.blocked.store(true, Ordering::Relaxed);
+                }
+                return shared.set_status(Status::Failed(format!(
+                    "Reconnecting to MEGA: {}. Click MEGA to try again.",
+                    describe(&err)
+                )));
+            }
+            let client = Arc::new(client);
+            *shared.client.lock().unwrap() = Some(Arc::clone(&client));
+            let stop = Arc::new(AtomicBool::new(false));
+            *shared.stop.lock().unwrap() = Arc::clone(&stop);
+            shared.set_status(Status::Ready);
+            follow_changes(shared, client, stop).await;
         });
     }
 
@@ -553,15 +598,33 @@ impl Mega {
     }
 }
 
+/// A MEGA client. With "MEGA only through Mullvad VPN" on, Mullvad is
+/// connected first, the sockets are bound to its tunnel, and a request is
+/// refused while the tunnel is gone (vpn.rs). Blocking.
 fn new_client() -> Result<mega::Client, String> {
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|err| err.to_string())?;
-    mega::Client::builder()
-        .timeout(None)
-        .build(http)
-        .map_err(|err| err.to_string())
+    let mut http = reqwest::Client::builder().connect_timeout(Duration::from_secs(20));
+    let tunnel = if crate::vpn::enabled() {
+        let interface = crate::vpn::ensure_connected()?;
+        http = http.interface(&interface);
+        Some(interface)
+    } else {
+        None
+    };
+    let http = http.build().map_err(|err| err.to_string())?;
+    let builder = mega::Client::builder().timeout(None);
+    match tunnel {
+        Some(interface) => builder.build(mega::GatedHttp::new(http, crate::vpn::gate(interface))),
+        None => builder.build(http),
+    }
+    .map_err(|err| err.to_string())
+}
+
+/// `new_client` off the runtime's worker threads: connecting Mullvad can
+/// take seconds.
+async fn make_client() -> Result<mega::Client, String> {
+    tokio::task::spawn_blocking(new_client)
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 /// Read the tree and quota, then follow the change feed until logout.
@@ -644,6 +707,12 @@ async fn follow_changes(shared: Arc<Shared>, client: Arc<mega::Client>, stop: Ar
                     }
                 }
                 shared.bump();
+            }
+            Err(mega::Error::Refused(_)) => {
+                // The VPN is down: nothing went out. Look again in 5 s,
+                // without counting it as MEGA failing.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
             }
             Err(err) => {
                 eprintln!("beefile: MEGA change feed: {}", describe(&err));
@@ -872,6 +941,28 @@ impl Mega {
         let key = key.ok_or_else(|| NO_NAME_KEY.to_string())?;
         keep_name_key(&self.shared);
         Ok(Some(key))
+    }
+
+    /// `dir` or a folder above it has a scrambled name on MEGA: what goes
+    /// in there is scrambled too, with the setting on or off.
+    fn under_scrambled(&self, dir: &Path) -> bool {
+        let made = self.shared.made_scrambled.lock().unwrap().clone();
+        let guard = self.shared.nodes.blocking_read();
+        let nodes = guard.as_ref();
+        dir.ancestors()
+            .take_while(|path| is_remote(path) && !is_root(path))
+            .any(|path| {
+                made.contains(path)
+                    || nodes
+                        .and_then(|nodes| resolve(nodes, path))
+                        .is_some_and(|node| names::is_scrambled(node.stored_name()))
+            })
+    }
+
+    /// The key for a name written into `dir`: scrambled while the setting
+    /// is on, or when `dir` sits in a scrambled folder.
+    fn namer_for(&self, dir: &Path) -> Result<Namer, String> {
+        self.namer(self.under_scrambled(dir))
     }
 
     /// Scramble (or unscramble) the names of these items and of everything
@@ -1696,7 +1787,7 @@ impl Mega {
             .iter()
             .map(|(path, _)| local_totals(path))
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        let namer = self.namer(false)?;
+        let namer = self.namer_for(into)?;
         let progress = Progress::new("Uploading", files, bytes);
         self.start_progress(&progress);
         let since = self.version();
@@ -1731,7 +1822,7 @@ impl Mega {
         if self.child_names(dir).contains(name) {
             return Err(format!("{name} already exists"));
         }
-        let stored_name = stored(&self.namer(false)?, name)?;
+        let stored_name = stored(&self.namer_for(dir)?, name)?;
         let since = self.version();
         self.runtime
             .handle()
@@ -1748,7 +1839,7 @@ impl Mega {
         if self.child_names(dir).contains(name) {
             return Err(format!("{name} already exists"));
         }
-        let stored_name = stored(&self.namer(false)?, name)?;
+        let stored_name = stored(&self.namer_for(dir)?, name)?;
         let since = self.version();
         self.runtime
             .handle()
@@ -1771,8 +1862,9 @@ impl Mega {
         if self.child_names(&dir).contains(name) {
             return Err(format!("{name} already exists"));
         }
-        // A scrambled name stays scrambled.
-        let stored_name = stored(&self.namer(names::is_scrambled(node.stored_name()))?, name)?;
+        // A scrambled name stays scrambled, and so does one in a scrambled folder.
+        let force = names::is_scrambled(node.stored_name()) || self.under_scrambled(&dir);
+        let stored_name = stored(&self.namer(force)?, name)?;
         let since = self.version();
         self.runtime
             .handle()
@@ -2065,7 +2157,6 @@ impl Mega {
             return Err(format!("Not a MEGA path: {}", path.display()));
         }
         let client = self.client()?;
-        let namer = self.namer(false)?;
         let mut current = root();
         let mut handle = self
             .folder_handle(&current)
@@ -2079,12 +2170,16 @@ impl Mega {
                     if self.stat(&next).is_some_and(|item| !item.is_dir) {
                         return Err(format!("{} is a file", next.display()));
                     }
+                    let namer = self.namer_for(&current)?;
                     let made = self
                         .runtime
                         .handle()
                         .block_on(client.create_folder_by_handle(&handle, &stored(&namer, &name)?))
                         .map_err(|err| format!("Creating {}: {}", next.display(), describe(&err)))?;
                     self.shared.made.lock().unwrap().insert(next.clone(), made.clone());
+                    if namer.is_some() {
+                        self.shared.made_scrambled.lock().unwrap().insert(next.clone());
+                    }
                     made
                 }
             };
@@ -2116,7 +2211,7 @@ impl Mega {
             return Ok(Uploaded::Exists);
         }
         let client = self.client()?;
-        let stored_name = stored(&self.namer(false)?, &name)?;
+        let stored_name = stored(&self.namer_for(&dir)?, &name)?;
         let extra: HashMap<String, String> = metadata_updates(description, tags)
             .into_iter()
             .filter_map(|(key, value)| value.map(|value| (key, value)))

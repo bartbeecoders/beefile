@@ -8,6 +8,10 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum Error {
+    /// The request was not sent: the gate set with `GatedHttp` refused it,
+    /// for example because the VPN is down. (BeeFile addition.)
+    #[error("{0}")]
+    Refused(String),
     /// Missing user session.
     #[error("missing user session (consider logging in first)")]
     MissingUserSession,
