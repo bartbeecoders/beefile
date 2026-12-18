@@ -26,6 +26,17 @@ use crate::model::{Entry, Kind};
 
 pub const ROOT: &str = "mega:";
 
+/// The shortest time between two file list reads asked for by hand.
+const RELOAD_GAP: Duration = Duration::from_secs(120);
+
+/// What `Mega::reload` did.
+pub enum Reload {
+    Started,
+    /// One ran recently; this long until the next may.
+    TooSoon(Duration),
+    NotConnected,
+}
+
 /// Files at or under this size are downloaded for the preview pane.
 pub const PREVIEW_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -289,23 +300,29 @@ impl Mega {
         });
     }
 
-    /// Read the whole file list again, for when it seems out of date.
-    pub fn reload(&self) {
+    /// Read the whole file list again, for when it seems out of date. It is
+    /// MEGA's heaviest request, so at most one every `RELOAD_GAP`.
+    pub fn reload(&self) -> Reload {
         let client = self.shared.client.lock().unwrap().clone();
-        let Some(client) = client else { return };
+        let Some(client) = client else { return Reload::NotConnected };
         {
             let mut last = self.shared.manual_reload.lock().unwrap();
-            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(900)) {
-                return;
+            if let Some(at) = *last {
+                if let Some(left) = RELOAD_GAP.checked_sub(at.elapsed()) {
+                    return Reload::TooSoon(left);
+                }
             }
             *last = Some(Instant::now());
         }
         let shared = Arc::clone(&self.shared);
         self.runtime.spawn(async move {
             shared.set_status(Status::Loading);
-            reload_tree(&shared, &client).await;
+            if reload_tree(&shared, &client).await {
+                save_cache(&shared, true).await;
+            }
             shared.set_status(Status::Ready);
         });
+        Reload::Started
     }
 
     /// The folder's contents, or None when the path is not a folder in the tree.
@@ -399,6 +416,39 @@ impl Mega {
             return Err(crate::fsops::CANCELLED.into());
         }
         result
+    }
+
+    /// Prepare a file for playing without downloading it first: one API
+    /// call for its address, then mpv reads whatever part it needs straight
+    /// from MEGA's storage. Blocking: call it off the UI thread.
+    pub fn open_stream(&self, path: &Path) -> Result<crate::player::SourceFactory, String> {
+        if self.shared.blocked.load(Ordering::Relaxed) {
+            return Err("MEGA blocked this account. Restart BeeFile to try again.".into());
+        }
+        let (client, node) = self.file_for(path)?;
+        let url = self
+            .runtime
+            .handle()
+            .block_on(client.download_url(&node))
+            .map_err(|err| {
+                if is_blocked(&err) {
+                    self.shared.blocked.store(true, Ordering::Relaxed);
+                }
+                format!("Playing {}: {}", node.name(), describe(&err))
+            })?;
+        let handle = self.runtime.handle().clone();
+        let url: Arc<str> = url.into();
+        Ok(Arc::new(move || {
+            Ok(Box::new(MegaStream {
+                handle: handle.clone(),
+                client: Arc::clone(&client),
+                url: Arc::clone(&url),
+                node: node.clone(),
+                pos: 0,
+                reader: None,
+                cancel: tokio_util::sync::CancellationToken::new(),
+            }) as Box<dyn crate::player::ByteSource>)
+        }))
     }
 
     /// Copy MEGA items into another MEGA folder. MEGA's API has no server
@@ -599,8 +649,9 @@ async fn follow_changes(shared: Arc<Shared>, client: Arc<mega::Client>, stop: Ar
         }
         if need_reload && last_reload.is_none_or(|at| at.elapsed() > Duration::from_secs(900)) {
             last_reload = Some(Instant::now());
-            reload_tree(&shared, &client).await;
-            save_cache(&shared, true).await;
+            if reload_tree(&shared, &client).await {
+                save_cache(&shared, true).await;
+            }
         }
         if let Some(rest) = Duration::from_secs(1).checked_sub(round.elapsed()) {
             tokio::time::sleep(rest).await;
@@ -633,10 +684,21 @@ fn fatal(err: &mega::Error) -> Option<String> {
     }
 }
 
-async fn reload_tree(shared: &Shared, client: &mega::Client) {
-    if let Ok(nodes) = client.fetch_own_nodes().await {
-        *shared.nodes.write().await = Some(nodes);
-        shared.bump();
+/// Read the whole tree again. False when MEGA did not answer with one.
+async fn reload_tree(shared: &Shared, client: &mega::Client) -> bool {
+    match client.fetch_own_nodes().await {
+        Ok(nodes) => {
+            *shared.nodes.write().await = Some(nodes);
+            shared.bump();
+            true
+        }
+        Err(err) => {
+            eprintln!("beefile: reading the MEGA file list: {}", describe(&err));
+            if is_blocked(&err) {
+                shared.blocked.store(true, Ordering::Relaxed);
+            }
+            false
+        }
     }
 }
 
@@ -660,6 +722,8 @@ fn children<'a>(
     node.children()
         .iter()
         .filter_map(|handle| nodes.get_node_by_handle(handle))
+        // Nodes other clients made without a name have no path to show.
+        .filter(|child| !child.name().is_empty())
 }
 
 fn subtree_bytes(nodes: &mega::Nodes, node: &mega::Node) -> u64 {
@@ -768,6 +832,105 @@ fn describe(err: &mega::Error) -> String {
     }
 }
 
+/// A MEGA file read from any position, decrypted on the way, for the player.
+/// A seek drops the connection; the next read opens one at the new place.
+struct MegaStream {
+    handle: tokio::runtime::Handle,
+    client: Arc<mega::Client>,
+    url: Arc<str>,
+    node: mega::Node,
+    pos: u64,
+    reader: Option<mega::RangeReader>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl MegaStream {
+    fn read_once(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        const STOPPED: &str = "Stopped";
+        let cancel = self.cancel.clone();
+        if cancel.is_cancelled() {
+            return Err(STOPPED.into());
+        }
+        if self.reader.is_none() {
+            let open = self.client.read_range(&self.url, &self.node, self.pos);
+            let reader = self.handle.block_on(async {
+                tokio::select! {
+                    _ = cancel.cancelled() => Err(STOPPED.to_string()),
+                    opened = tokio::time::timeout(Duration::from_secs(30), open) => match opened {
+                        Ok(Ok(reader)) => Ok(reader),
+                        Ok(Err(err)) => Err(stream_error(&err)),
+                        Err(_) => Err("MEGA did not answer".to_string()),
+                    },
+                }
+            })?;
+            self.reader = Some(reader);
+        }
+        let reader = self.reader.as_mut().expect("opened above");
+        let count = self.handle.block_on(async {
+            tokio::select! {
+                _ = cancel.cancelled() => Err(STOPPED.to_string()),
+                read = tokio::time::timeout(Duration::from_secs(30), reader.read(buf)) => match read {
+                    Ok(Ok(count)) => Ok(count),
+                    Ok(Err(err)) => Err(format!("Reading from MEGA: {err}")),
+                    Err(_) => Err("MEGA stopped sending".to_string()),
+                },
+            }
+        });
+        match count {
+            Ok(count) => {
+                self.pos += count as u64;
+                Ok(count)
+            }
+            Err(err) => {
+                self.reader = None;
+                Err(err)
+            }
+        }
+    }
+}
+
+impl crate::player::ByteSource for MegaStream {
+    fn size(&self) -> u64 {
+        self.node.size()
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        if self.pos >= self.node.size() {
+            return Ok(0);
+        }
+        let had_connection = self.reader.is_some();
+        match self.read_once(buf) {
+            // A connection that sat idle while the movie was paused may be
+            // gone. One new connection, never a loop: MEGA blocks accounts
+            // that keep asking.
+            Err(_) if had_connection && !self.cancel.is_cancelled() => self.read_once(buf),
+            other => other,
+        }
+    }
+
+    fn seek(&mut self, pos: u64) -> Result<(), String> {
+        if pos != self.pos {
+            self.pos = pos;
+            self.reader = None;
+        }
+        Ok(())
+    }
+
+    fn canceller(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let cancel = self.cancel.clone();
+        Arc::new(move || cancel.cancel())
+    }
+}
+
+fn stream_error(err: &mega::Error) -> String {
+    let text = describe(err);
+    if text.contains("509") {
+        "MEGA's transfer quota is used up for now. Try again later.".into()
+    } else {
+        format!("Reading from MEGA: {text}")
+    }
+}
+
 /// Where downloaded copies of MEGA files go for preview and opening.
 pub fn cache_dir() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
@@ -808,7 +971,7 @@ fn keyring_clear() {
     keyring_del(SESSION);
 }
 
-fn keyring_get(service: &str) -> Option<String> {
+pub(crate) fn keyring_get(service: &str) -> Option<String> {
     let out = Command::new("secret-tool")
         .arg("lookup")
         .args(keyring_attrs(service))
@@ -819,7 +982,7 @@ fn keyring_get(service: &str) -> Option<String> {
     (out.status.success() && !text.trim().is_empty()).then_some(text)
 }
 
-fn keyring_put(service: &str, label: &str, secret: &str) -> Result<(), String> {
+pub(crate) fn keyring_put(service: &str, label: &str, secret: &str) -> Result<(), String> {
     let mut child = Command::new("secret-tool")
         .args(["store", "--label", label])
         .args(keyring_attrs(service))
@@ -844,7 +1007,7 @@ fn keyring_put(service: &str, label: &str, secret: &str) -> Result<(), String> {
     }
 }
 
-fn keyring_del(service: &str) {
+pub(crate) fn keyring_del(service: &str) {
     let _ = Command::new("secret-tool")
         .arg("clear")
         .args(keyring_attrs(service))
@@ -879,7 +1042,8 @@ async fn resume_with_cache(shared: Arc<Shared>, client: mega::Client, nodes: meg
     follow_changes(shared, client, stop).await;
 }
 
-fn state_dir() -> PathBuf {
+/// `~/.local/state/beefile`, or under `$XDG_STATE_HOME`.
+pub fn state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
@@ -887,8 +1051,19 @@ fn state_dir() -> PathBuf {
         .join("beefile")
 }
 
+/// v2: trees cached before moves were applied right (moved folders lost
+/// their contents) are not read; the next start reads the list once.
 fn cache_file() -> PathBuf {
-    state_dir().join("mega-tree.bin")
+    state_dir().join("mega-tree-v2.bin")
+}
+
+/// Caches of an older format, removed when found.
+const OLD_CACHE_FILES: &[&str] = &["mega-tree.bin"];
+
+fn remove_old_caches() {
+    for name in OLD_CACHE_FILES {
+        let _ = std::fs::remove_file(state_dir().join(name));
+    }
 }
 
 /// The cache key from the keyring, made on first use.
@@ -956,6 +1131,7 @@ fn write_cache(json: &[u8]) -> Result<(), String> {
 }
 
 fn load_cache() -> Option<mega::Nodes> {
+    remove_old_caches();
     let data = std::fs::read(cache_file()).ok()?;
     let key = cache_key(false)?;
     serde_json::from_slice(&unseal(&key, &data)?).ok()
@@ -983,6 +1159,7 @@ fn unseal(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn forget_cache() {
+    remove_old_caches();
     let _ = std::fs::remove_file(cache_file());
     keyring_del(CACHE_KEY);
 }
@@ -1022,6 +1199,28 @@ impl Progress {
         )
     }
 
+    /// Totals found after the work started, once the files are counted.
+    pub fn set_totals(&self, files: u64, bytes: u64) {
+        self.files_total.store(files, Ordering::Relaxed);
+        self.bytes_total.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn add_bytes(&self, bytes: u64) {
+        self.bytes_done.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn file_done(&self) {
+        self.files_done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Share done, 0.0 to 1.0, by bytes; by files when there are no bytes.
+    /// None until the totals are known.
+    pub fn fraction(&self) -> Option<f32> {
+        let (files_done, files, done, bytes) = self.snapshot();
+        let (done, total) = if bytes > 0 { (done, bytes) } else { (files_done, files) };
+        (total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+
     /// Count a file that was skipped or failed, so totals still add up.
     pub fn skip(&self, bytes: u64) {
         self.files_done.fetch_add(1, Ordering::Relaxed);
@@ -1052,6 +1251,9 @@ impl Progress {
         let done = self.bytes_done.load(Ordering::Relaxed);
         let total = self.bytes_total.load(Ordering::Relaxed);
         let secs = self.started.elapsed().as_secs_f64().max(0.001);
+        if files_total == 0 && total == 0 {
+            return format!("{}…", self.verb);
+        }
         let mut text = self.verb.to_string();
         if files_total > 1 {
             text.push_str(&format!(" {} of {files_total}", (files_done + 1).min(files_total)));
@@ -1131,14 +1333,9 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<T> {
 // Changing MEGA
 
 impl Mega {
-    /// What the status bar shows while a transfer runs.
-    pub fn progress_text(&self) -> Option<String> {
-        self.shared
-            .progress
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|progress| progress.text())
+    /// The running transfer, for the status bar's bar.
+    pub fn progress(&self) -> Option<Arc<Progress>> {
+        self.shared.progress.lock().unwrap().clone()
     }
 
     fn start_progress(&self, progress: &Arc<Progress>) {
@@ -1808,6 +2005,53 @@ async fn upload_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reading a MEGA file from the middle must decrypt as if read from
+    /// the start. openssl is the second opinion on AES-128-CTR.
+    #[test]
+    fn a_range_decrypts_like_the_whole_file() {
+        use std::io::Write;
+        let plain: Vec<u8> = (0..100_000u32).map(|n| (n * 31 % 251) as u8).collect();
+        let key = *b"0123456789abcdef";
+        let iv = *b"MEGAnonc";
+        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let child = Command::new("openssl")
+            .args(["enc", "-aes-128-ctr", "-K", &hex(&key), "-iv"])
+            .arg(format!("{}{}", hex(&iv), "00".repeat(8)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else {
+            eprintln!("skipped: no openssl");
+            return;
+        };
+        let mut stdin = child.stdin.take().unwrap();
+        let input = plain.clone();
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let cipher = child.wait_with_output().unwrap().stdout;
+        writer.join().unwrap().unwrap();
+        assert_eq!(cipher.len(), plain.len());
+        assert_ne!(cipher, plain);
+
+        // Starts inside a block, on a block edge, at zero and at the end.
+        for start in [0usize, 16, 12_345, 65_536 + 7, 99_999, 100_000] {
+            let rest = futures::io::Cursor::new(cipher[start..].to_vec());
+            let mut reader =
+                mega::RangeReader::new(Some(Box::pin(rest)), &key, &iv, start as u64, plain.len() as u64)
+                    .unwrap();
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let count = futures::executor::block_on(reader.read(&mut buf)).unwrap();
+                if count == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..count]);
+            }
+            assert_eq!(out, plain[start..], "from byte {start}");
+        }
+    }
 
     #[test]
     fn mega_paths() {

@@ -1,0 +1,2 @@
+When moving a file or copying a file, whilst holding the alt keep, will show a dialog that asks if the file needs to be encrypted.
+The encryption should ask for a password. Encrypt the file(s) with a furture proof encryption method.

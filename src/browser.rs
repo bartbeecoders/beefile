@@ -15,10 +15,13 @@ use gpui::{
 use notify::Watcher;
 
 use crate::cloud::{self, Mega};
+use crate::crypt;
 use crate::format::{self, Crumb};
 use crate::fsops::{self, Place};
 use crate::model::{self, Kind, Listing, SortKey};
 use crate::openers;
+use crate::player::{self, ByteSource, Media, SourceFactory};
+use crate::playerview::{PlayerEvent, PlayerView};
 use crate::preview::{self, Preview};
 use crate::props;
 use crate::theme::{self, Palette};
@@ -47,6 +50,7 @@ actions!(
         Yank,
         Cut,
         Paste,
+        PasteEncrypted,
         CopyPath,
         TrashAction,
         DeletePermanent,
@@ -69,6 +73,7 @@ actions!(
         ShowProperties,
         ToggleUsage,
         TogglePreview,
+        PlayInPane,
     ]
 );
 
@@ -86,13 +91,21 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl-Shift-Tab  Ctrl-PgUp", "Previous tab"),
     ("~", "Home"),
     ("Enter on a file", "Linked app, or xdg-open"),
+    ("Enter on a movie", "Play it here, also straight from MEGA"),
+    ("Enter on movie.mkv.age", "Play an encrypted movie, asks the password"),
+    ("Shift-P", "Play the movie in the preview pane"),
+    ("In the player", "Space  ← →  ↑ ↓  m  s  a  f  Esc"),
     ("Space", "Mark and move down"),
     ("Shift-J  Shift-K", "Mark a range"),
     ("Ctrl-A", "Mark or unmark visible files"),
     ("y", "Copy"),
     ("x", "Cut"),
     ("p", "Paste"),
+    ("Alt-p", "Paste, asks to encrypt with a password"),
+    ("Movies into MEGA", "Encrypted by default. Alt-p, n for plain"),
     ("Drag", "Move onto a folder. Ctrl copies"),
+    ("Alt while dropping", "Asks to encrypt the copies (.age)"),
+    ("  then  o  /  f", "Other password / forget the saved one"),
     ("Drag over a tab", "Switch to it, then drop"),
     ("Right-click a folder", "Favorite, or open foot or Cursor"),
     ("Right-click a file", "BeeNote for text, or link an app"),
@@ -155,6 +168,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("y", Yank, Some("BeeFile")),
         KeyBinding::new("x", Cut, Some("BeeFile")),
         KeyBinding::new("p", Paste, Some("BeeFile")),
+        KeyBinding::new("alt-p", PasteEncrypted, Some("BeeFile")),
+        KeyBinding::new("shift-p", PlayInPane, Some("BeeFile")),
         KeyBinding::new("shift-y", CopyPath, Some("BeeFile")),
         KeyBinding::new("ctrl-c", CopyPath, Some("BeeFile")),
         KeyBinding::new("d", TrashAction, Some("BeeFile")),
@@ -209,11 +224,37 @@ enum PromptKind {
     MegaEmail,
     MegaPassword { email: String },
     MegaCode { email: String, password: String },
+    /// Alt held at a drop or paste: encrypt the copies?
+    /// `saved`: a password is saved and `y` uses it.
+    EncryptAsk { transfer: Transfer, saved: bool },
+    EncryptPassword(Transfer),
+    EncryptRepeat { transfer: Transfer, password: String },
+    /// A new password was typed: keep it in the keyring?
+    EncryptRemember { transfer: Transfer, password: String },
+    /// The password of an encrypted movie, to play it.
+    PlayPassword { path: PathBuf, full: bool },
+}
+
+/// A copy or move waiting for the encryption question.
+#[derive(Clone, Debug)]
+struct Transfer {
+    paths: Vec<PathBuf>,
+    dest: PathBuf,
+    copy: bool,
+    /// From the clipboard, rather than a drop.
+    paste: bool,
+    /// Encrypt the movies only and copy the rest as it is: what a copy to
+    /// MEGA does without being asked.
+    only_movies: bool,
 }
 
 impl PromptKind {
     fn is_confirm(&self) -> bool {
-        matches!(self, Self::Trash { .. } | Self::Delete { .. })
+        matches!(self, Self::Trash { .. }
+                | Self::Delete { .. }
+                | Self::EncryptAsk { .. }
+                | Self::EncryptRemember { .. }
+        )
     }
 
     fn label(&self) -> &'static str {
@@ -229,6 +270,10 @@ impl PromptKind {
             Self::MegaEmail => "MEGA email",
             Self::MegaPassword { .. } => "MEGA password",
             Self::MegaCode { .. } => "MEGA 2FA code",
+            Self::EncryptAsk { .. } => "Encrypt",
+            Self::EncryptRemember { .. } => "Remember",
+            Self::EncryptPassword(_) | Self::PlayPassword { .. } => "Password",
+            Self::EncryptRepeat { .. } => "Repeat password",
         }
     }
 }
@@ -383,6 +428,10 @@ pub struct Browser {
     busy: bool,
     /// The running work is a copy, move or transfer that Esc can stop.
     can_cancel: bool,
+    /// Local work that reports progress (encryption), for the status bar.
+    work_progress: Option<Arc<cloud::Progress>>,
+    /// The encryption password saved in the keyring, read at start.
+    saved_password: Option<String>,
     free: Option<u64>,
     generation: u64,
     pending_select: Option<String>,
@@ -430,6 +479,27 @@ pub struct Browser {
     mega_login: Option<(String, String)>,
     /// Where to go once a MEGA login finishes.
     mega_goto: Option<PathBuf>,
+    /// The movie player. While it is open it fills the window.
+    player: Option<Entity<PlayerView>>,
+    player_events: Option<gpui::Subscription>,
+    /// The movie in the preview pane, and the row it belongs to.
+    pane_player: Option<(PathBuf, Entity<PlayerView>)>,
+    /// Players to stop at the next render, which has the window they need.
+    retired_players: Vec<Entity<PlayerView>>,
+    /// Give the keyboard to the player, or back to the list, at the next render.
+    focus_player: bool,
+    focus_list: bool,
+    /// A MEGA movie is being asked for: do not ask twice.
+    stream_opening: bool,
+    /// An encrypted movie waiting for its password: ask at the next render.
+    pending_play_prompt: Option<(PathBuf, bool)>,
+    /// Movies bound for MEGA with no saved password: ask for one at the next render.
+    pending_encrypt: Option<Transfer>,
+    /// The next copy or drop stays plain: "n" was answered to the encrypt question.
+    force_plain: bool,
+    /// The encrypted bytes of that movie, kept while the password is asked
+    /// for, so a second try does not ask MEGA for the file again.
+    play_base: Option<(PathBuf, SourceFactory)>,
 }
 
 /// Which divider is being dragged.
@@ -511,6 +581,8 @@ impl Browser {
             note: None,
             busy: false,
             can_cancel: false,
+            work_progress: None,
+            saved_password: None,
             free: None,
             generation: 0,
             pending_select: select,
@@ -540,9 +612,21 @@ impl Browser {
             pending_mega_login: false,
             mega_login: None,
             mega_goto: None,
+            player: None,
+            player_events: None,
+            pane_player: None,
+            retired_players: Vec::new(),
+            focus_player: false,
+            focus_list: false,
+            stream_opening: false,
+            pending_play_prompt: None,
+            pending_encrypt: None,
+            force_plain: false,
+            play_base: None,
         };
         this.mega_seen = this.mega.status();
         this.spawn_mega_poll(mega_rx, cx);
+        this.load_saved_password(cx);
         this.read_layout();
         this.preview_on = std::fs::read_to_string(&this.preview_file)
             .map(|text| text.trim() != "off")
@@ -863,11 +947,23 @@ impl Browser {
     }
 
     fn open_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.promote_pane_player(path, cx) {
+            return;
+        }
+        if crypt::is_encrypted_movie(path) && !self.openers.contains_key(crypt::EXT) {
+            self.play_encrypted(path.to_path_buf(), true, None, cx);
+            return;
+        }
         if cloud::is_remote(path) {
             self.open_mega_file(path.to_path_buf(), cx);
             return;
         }
         let spec = openers::file_extension(path).and_then(|ext| self.openers.get(&ext).cloned());
+        // Movies play in BeeFile, unless their extension is linked to an app.
+        if spec.is_none() && player::is_video(path) {
+            self.show_player(path, Media::File(path.to_path_buf()), true, cx);
+            return;
+        }
         let result = match &spec {
             Some(spec) => openers::launch_spec(spec, path),
             None => fsops::open_with_system(path),
@@ -1000,6 +1096,7 @@ impl Browser {
             this.update(cx, |this, cx| {
                 this.busy = false;
                 this.can_cancel = false;
+                this.work_progress = None;
                 fsops::reset_cancel();
                 match result {
                     Err(err) if err == fsops::CANCELLED => {
@@ -1074,6 +1171,15 @@ impl Browser {
                     return;
                 }
                 self.open_prompt(PromptKind::MegaPassword { email }, String::new(), 0, window, cx);
+            }
+            PromptKind::PlayPassword { path, full } => {
+                let password = prompt.text.clone();
+                self.close_prompt(false, window);
+                if password.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                self.play_encrypted(path, full, Some(password), cx);
             }
             PromptKind::MegaPassword { email } => {
                 let password = prompt.text.clone();
@@ -1240,6 +1346,52 @@ impl Browser {
                     Ok(format!("Deleted {count}"))
                 });
             }
+            PromptKind::EncryptAsk { transfer, .. } => {
+                self.close_prompt(false, window);
+                match self.saved_password.clone() {
+                    Some(password) => self.encrypt_transfer(transfer, password, false, cx),
+                    None => self.open_prompt(
+                        PromptKind::EncryptPassword(transfer),
+                        String::new(),
+                        0,
+                        window,
+                        cx,
+                    ),
+                }
+            }
+            PromptKind::EncryptRemember { transfer, password } => {
+                self.close_prompt(false, window);
+                self.encrypt_transfer(transfer, password, true, cx);
+            }
+            PromptKind::EncryptPassword(transfer) => {
+                if prompt.text.chars().count() < crypt::MIN_PASSWORD {
+                    self.error = Some(format!(
+                        "The password needs at least {} characters",
+                        crypt::MIN_PASSWORD
+                    ));
+                    cx.notify();
+                    return;
+                }
+                self.error = None;
+                self.close_prompt(false, window);
+                let kind = PromptKind::EncryptRepeat { transfer, password: prompt.text };
+                self.open_prompt(kind, String::new(), 0, window, cx);
+            }
+            PromptKind::EncryptRepeat { transfer, password } => {
+                self.close_prompt(false, window);
+                if prompt.text != password {
+                    self.error = Some("The passwords differ. Type it again.".into());
+                    self.open_prompt(PromptKind::EncryptPassword(transfer), String::new(), 0, window, cx);
+                    return;
+                }
+                self.error = None;
+                if self.saved_password.as_deref() == Some(password.as_str()) {
+                    self.encrypt_transfer(transfer, password, false, cx);
+                } else {
+                    let kind = PromptKind::EncryptRemember { transfer, password };
+                    self.open_prompt(kind, String::new(), 0, window, cx);
+                }
+            }
             PromptKind::LinkOpen { path, ext } => {
                 let spec = prompt.text.trim().to_string();
                 self.close_prompt(false, window);
@@ -1266,6 +1418,36 @@ impl Browser {
         let confirm_kind = prompt.kind.is_confirm();
         self.ate_key = true;
 
+        if !mods.control && !mods.alt {
+            match (prompt.kind.clone(), key) {
+                (PromptKind::EncryptAsk { transfer, .. }, "n") => {
+                    self.close_prompt(false, window);
+                    self.plain_transfer(transfer, window, cx);
+                    return;
+                }
+                (PromptKind::EncryptAsk { transfer, .. }, "o") => {
+                    self.close_prompt(false, window);
+                    self.open_prompt(PromptKind::EncryptPassword(transfer), String::new(), 0, window, cx);
+                    return;
+                }
+                (PromptKind::EncryptAsk { transfer, saved: true }, "f") => {
+                    self.saved_password = None;
+                    cx.background_executor()
+                        .spawn(async { crypt::forget_password() })
+                        .detach();
+                    self.note = Some("Forgot the saved password".into());
+                    self.close_prompt(false, window);
+                    self.open_prompt(PromptKind::EncryptPassword(transfer), String::new(), 0, window, cx);
+                    return;
+                }
+                (PromptKind::EncryptRemember { transfer, password }, "n") => {
+                    self.close_prompt(false, window);
+                    self.encrypt_transfer(transfer, password, false, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key == "escape" || (confirm_kind && key == "n" && !mods.control && !mods.alt) {
             self.close_prompt(true, window);
             self.error = None;
@@ -1370,7 +1552,19 @@ impl Browser {
         self.reveal(cx);
     }
 
-    fn quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        // Stop the players first, so a movie's place is saved.
+        let players: Vec<Entity<PlayerView>> = self
+            .player
+            .take()
+            .into_iter()
+            .chain(self.pane_player.take().map(|(_, view)| view))
+            .chain(std::mem::take(&mut self.retired_players))
+            .collect();
+        for view in players {
+            view.update(cx, |view, _| view.release(window));
+        }
+        player::wait_closed(Duration::from_secs(2));
         cx.quit();
     }
 
@@ -1539,9 +1733,32 @@ impl Browser {
         if self.typing() {
             return;
         }
+        if cloud::is_remote(&self.cwd) {
+            self.reread_mega(cx);
+        }
         self.refresh_places();
         self.reset_usage();
         self.reload(cx, true);
+    }
+
+    /// Read the MEGA file list again, and say so, or why not.
+    fn reread_mega(&mut self, cx: &mut Context<Self>) {
+        match self.mega.reload() {
+            cloud::Reload::Started => {
+                self.note = Some("Reading the MEGA file list again…".into());
+                self.error = None;
+            }
+            cloud::Reload::TooSoon(left) => {
+                self.note = Some(format!(
+                    "The MEGA file list was read moments ago. Again in {} s; MEGA blocks accounts that ask too often.",
+                    left.as_secs().max(1)
+                ));
+            }
+            cloud::Reload::NotConnected => {
+                self.error = Some("MEGA is not connected".into());
+            }
+        }
+        cx.notify();
     }
 
     fn yank(&mut self, _: &Yank, _: &mut Window, cx: &mut Context<Self>) {
@@ -1572,7 +1789,15 @@ impl Browser {
         cx.notify();
     }
 
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_clip(false, window, cx);
+    }
+
+    fn paste_encrypted(&mut self, _: &PasteEncrypted, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_clip(true, window, cx);
+    }
+
+    fn paste_clip(&mut self, ask_encrypt: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.typing() {
             return;
         }
@@ -1586,6 +1811,17 @@ impl Browser {
         let sources = match clip {
             Clip::Copy(paths) | Clip::Cut(paths) => paths,
         };
+        if ask_encrypt {
+            let transfer = Transfer { paths: sources, dest, copy: !cut, paste: true, only_movies: false };
+            let saved = self.saved_password.is_some();
+            self.open_prompt(PromptKind::EncryptAsk { transfer, saved }, String::new(), 0, window, cx);
+            return;
+        }
+        if !std::mem::take(&mut self.force_plain) && movies_for_mega(&sources, &dest) {
+            let transfer = Transfer { paths: sources, dest, copy: !cut, paste: true, only_movies: true };
+            self.encrypt_by_default(transfer, cx);
+            return;
+        }
         if cloud::is_remote(&dest) || sources.iter().any(|path| cloud::is_remote(path)) {
             self.transfer_mega(sources, dest, !cut, cut, cx);
             return;
@@ -1627,6 +1863,11 @@ impl Browser {
         copy: bool,
         cx: &mut Context<Self>,
     ) {
+        if !std::mem::take(&mut self.force_plain) && movies_for_mega(&paths, &dest) {
+            let transfer = Transfer { paths, dest, copy, paste: false, only_movies: true };
+            self.encrypt_by_default(transfer, cx);
+            return;
+        }
         if cloud::is_remote(&dest) || paths.iter().any(|path| cloud::is_remote(path)) {
             if !copy && paths.iter().all(|path| path.parent() == Some(dest.as_path())) {
                 return;
@@ -1647,6 +1888,181 @@ impl Browser {
             false,
             move || fsops::drop_into(&paths, &dest, copy),
         );
+    }
+
+    /// A drop with Alt held: ask whether to encrypt the copies.
+    fn ask_encrypt(
+        &mut self,
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+        copy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let transfer = Transfer { paths, dest, copy, paste: false, only_movies: false };
+        let saved = self.saved_password.is_some();
+        self.open_prompt(PromptKind::EncryptAsk { transfer, saved }, String::new(), 0, window, cx);
+    }
+
+    /// Read the saved encryption password off the UI thread: the keyring
+    /// may be slow, or ask to be unlocked.
+    fn load_saved_password(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async { crypt::saved_password() })
+                .await;
+            this.update(cx, |this, _| this.saved_password = saved).ok();
+        })
+        .detach();
+    }
+
+    /// The transfer the status bar shows: MEGA's, else local work's.
+    fn active_progress(&self) -> Option<Arc<cloud::Progress>> {
+        self.mega.progress().or_else(|| self.work_progress.clone())
+    }
+
+    /// The question answered no: copy or move as without Alt.
+    fn plain_transfer(&mut self, transfer: Transfer, window: &mut Window, cx: &mut Context<Self>) {
+        // Plain was asked for: movies bound for MEGA stay plain too.
+        self.force_plain = true;
+        if transfer.paste {
+            self.paste_clip(false, window, cx);
+        } else {
+            self.accept_drop(transfer.paths, transfer.dest, transfer.copy, cx);
+        }
+    }
+
+    /// Movies copied or moved to MEGA are encrypted without being asked:
+    /// with the saved password, or one asked for now when none is saved.
+    fn encrypt_by_default(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
+        match self.saved_password.clone() {
+            Some(password) => self.encrypt_transfer(transfer, password, false, cx),
+            None => {
+                self.note = Some(
+                    "Movies go to MEGA encrypted. Choose a password. Esc cancels; Alt-p, then n, copies them plain."
+                        .into(),
+                );
+                self.error = None;
+                self.pending_encrypt = Some(transfer);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Copy or move `transfer` as `.age` files sealed with `password`. A move
+    /// reads each encrypted file back before it deletes the originals. Into
+    /// MEGA, the files are encrypted in a local staging folder first.
+    /// `remember`: save the password in the keyring first.
+    fn encrypt_transfer(
+        &mut self,
+        transfer: Transfer,
+        password: String,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Transfer { paths, dest, copy, paste, only_movies } = transfer;
+        let seal = if only_movies { crypt::encrypt_movies_into } else { crypt::encrypt_into };
+        if paths.iter().any(|path| cloud::is_remote(path)) {
+            self.error = Some("Encryption works on local files: download them from MEGA first".into());
+            cx.notify();
+            return;
+        }
+        if self.busy {
+            self.error = Some("Busy".into());
+            cx.notify();
+            return;
+        }
+        if remember {
+            self.saved_password = Some(password.clone());
+        }
+        let progress = cloud::Progress::new("Encrypting", 0, 0);
+        self.work_progress = Some(Arc::clone(&progress));
+        // Saving runs first, with the work, off the UI thread. A failure is
+        // reported after the result, not fatal.
+        let save = move |password: &str| -> String {
+            if !remember {
+                return String::new();
+            }
+            match crypt::save_password(password) {
+                Ok(()) => ". Password saved in the keyring".into(),
+                Err(err) => format!(". The password was not saved: {err}"),
+            }
+        };
+        let clear_cut = paste && !copy;
+        if !copy {
+            for path in &paths {
+                self.marks.remove(path);
+            }
+        }
+        let summary = move |outcome: &crypt::Outcome| {
+            let sealed = outcome.files - outcome.plain;
+            let mut message = format!(
+                "{} {} {}",
+                if copy { "Encrypted" } else { "Encrypted and moved" },
+                sealed,
+                match (only_movies, sealed == 1) {
+                    (true, true) => "movie",
+                    (true, false) => "movies",
+                    (false, true) => "file",
+                    (false, false) => "files",
+                }
+            );
+            if outcome.plain > 0 {
+                message.push_str(&format!(", {} other {} as they are", outcome.plain, if outcome.plain == 1 { "file" } else { "files" }));
+            }
+            if outcome.skipped > 0 {
+                message.push_str(&format!(", {} links or special files left out", outcome.skipped));
+            }
+            message
+        };
+        let remove_originals = move |paths: &[PathBuf]| -> Result<(), String> {
+            for path in paths {
+                fsops::delete_permanent(path)?;
+            }
+            Ok(())
+        };
+        if !cloud::is_remote(&dest) {
+            self.spawn_cancellable(cx, "Encrypting…", clear_cut, move || {
+                let saved = save(&password);
+                let outcome = seal(&paths, &dest, &password, !copy, &progress)?;
+                if !copy {
+                    remove_originals(&paths)?;
+                }
+                Ok(format!("{}{saved}", summary(&outcome)))
+            });
+            return;
+        }
+        let mega = Arc::clone(&self.mega);
+        self.spawn_cancellable(cx, "Encrypting for MEGA…", clear_cut, move || {
+            let staging = cloud::cache_dir().join(format!(".encrypt-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&staging);
+            std::fs::create_dir_all(&staging)
+                .map_err(|err| format!("{}: {err}", staging.display()))?;
+            let result = (|| {
+                let saved = save(&password);
+                let outcome = seal(&paths, &staging, &password, !copy, &progress)?;
+                // MEGA leaves taken names alone; a move must not then delete.
+                for made in &outcome.made {
+                    if let Some(name) = made.file_name() {
+                        if mega.stat(&dest.join(name)).is_some() {
+                            return Err(format!(
+                                "{} is already on MEGA. Nothing was {}.",
+                                name.to_string_lossy(),
+                                if copy { "copied" } else { "moved" }
+                            ));
+                        }
+                    }
+                }
+                mega.upload_into(&outcome.made, &dest)?;
+                if !copy {
+                    remove_originals(&paths)?;
+                }
+                Ok(format!("{} to MEGA{saved}", summary(&outcome)))
+            })();
+            let _ = std::fs::remove_dir_all(&staging);
+            result
+        });
     }
 
     /// Hand a file drag to the compositor once it reaches the window edge, so it
@@ -2403,9 +2819,23 @@ impl Browser {
                 cx.notify();
                 return;
             }
-            _ => {
+            // A saved session that was never tried this run: resume it. Only
+            // from Off, so a failure is never retried on its own.
+            cloud::Status::Off { saved: true } if self.mega.connect() => {
                 self.listing.set_entries(Vec::new(), None, false);
-                self.error = Some("MEGA is not connected. Click MEGA in the sidebar.".into());
+                cx.notify();
+                return;
+            }
+            status => {
+                self.listing.set_entries(Vec::new(), None, false);
+                // Say why: blocked, unreachable, list not read, session ended.
+                self.error = Some(match status {
+                    cloud::Status::Failed(reason) if reason.contains("blocked") => reason,
+                    cloud::Status::Failed(reason) => {
+                        format!("{reason}   Click MEGA in the sidebar to try again.")
+                    }
+                    _ => "MEGA is not connected. Click MEGA in the sidebar.".into(),
+                });
                 cx.notify();
                 return;
             }
@@ -2444,7 +2874,7 @@ impl Browser {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(400))
                     .await;
-                let go_on = this.update(cx, |this, cx| match this.mega.progress_text() {
+                let go_on = this.update(cx, |this, cx| match this.active_progress().map(|p| p.text()) {
                     Some(text) => {
                         seen = true;
                         if this.error.is_none() {
@@ -2572,6 +3002,11 @@ impl Browser {
             self.open_local_copy(&local, cx);
             return;
         }
+        let linked = openers::file_extension(&path).is_some_and(|ext| self.openers.contains_key(&ext));
+        if !linked && player::is_video(&path) {
+            self.stream_mega(path, true, cx);
+            return;
+        }
         let mega = Arc::clone(&self.mega);
         let name = path
             .file_name()
@@ -2607,8 +3042,242 @@ impl Browser {
         .detach();
     }
 
+    /// Play a MEGA movie without downloading it first. One API call asks
+    /// where its bytes are; the player then reads what it needs.
+    fn stream_mega(&mut self, path: PathBuf, full: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.stream_opening, true) {
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.note = Some(format!("Opening {name} from MEGA…"));
+        self.error = None;
+        self.menu = None;
+        cx.notify();
+        let mega = Arc::clone(&self.mega);
+        cx.spawn(async move |this, cx| {
+            let target = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { mega.open_stream(&target) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.stream_opening = false;
+                this.note = None;
+                match result {
+                    Ok(open) => {
+                        let key = path.to_string_lossy().into_owned();
+                        this.show_player(&path, Media::Source { key, open }, full, cx);
+                    }
+                    Err(err) => this.error = Some(err),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Play a movie BeeFile encrypted (`.mkv.age`), local or on MEGA, without
+    /// decrypting it to disk: the player reads through a decrypting layer.
+    /// `typed` is a password just asked for; without it the saved one is tried.
+    fn play_encrypted(&mut self, path: PathBuf, full: bool, typed: Option<String>, cx: &mut Context<Self>) {
+        let asked = typed.is_some();
+        let Some(password) = typed.or_else(|| self.saved_password.clone()) else {
+            self.pending_play_prompt = Some((path, full));
+            cx.notify();
+            return;
+        };
+        if std::mem::replace(&mut self.stream_opening, true) {
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.note = Some(format!("Opening {name}…"));
+        self.error = None;
+        self.menu = None;
+        cx.notify();
+        let kept = self
+            .play_base
+            .as_ref()
+            .filter(|(have, _)| *have == path)
+            .map(|(_, base)| Arc::clone(base));
+        let mega = Arc::clone(&self.mega);
+        cx.spawn(async move |this, cx| {
+            let target = path.clone();
+            let secret = password.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let base = match kept {
+                        Some(base) => base,
+                        None => encrypted_base(&mega, &target)?,
+                    };
+                    // Reads the file's header and checks the password.
+                    let first = base().and_then(|source| crypt::open_source(source, &secret));
+                    Ok::<_, String>((base, first))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.stream_opening = false;
+                this.note = None;
+                match result {
+                    Err(err) => this.error = Some(err),
+                    Ok((base, Err(err))) if err == crypt::WRONG_PASSWORD => {
+                        this.error = Some(if asked {
+                            "Wrong password. Type it again, or Esc.".into()
+                        } else {
+                            "The saved password does not open this movie. Type its password.".into()
+                        });
+                        this.play_base = Some((path.clone(), base));
+                        this.pending_play_prompt = Some((path, full));
+                    }
+                    Ok((_, Err(err))) => this.error = Some(err),
+                    Ok((base, Ok(first))) => {
+                        this.play_base = None;
+                        // mpv usually opens the source once: it gets the one
+                        // already opened. A later open derives the key again.
+                        let first = std::sync::Mutex::new(Some(first));
+                        let open: SourceFactory = Arc::new(move || match first.lock().unwrap().take() {
+                            Some(source) => Ok(source),
+                            None => crypt::open_source(base()?, &password),
+                        });
+                        let key = path.to_string_lossy().into_owned();
+                        this.show_player(&path, Media::Source { key, open }, full, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open the player on `media`: over the whole window, or in the preview
+    /// pane for the row at `path`.
+    fn show_player(&mut self, path: &Path, media: Media, full: bool, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let palette = self.palette;
+        self.retired_players
+            .extend(self.pane_player.take().map(|(_, view)| view));
+        let view = cx.new(|cx| PlayerView::new(media, name, palette, full, false, cx));
+        if full {
+            self.set_player(view, cx);
+        } else {
+            self.pane_player = Some((path.to_path_buf(), view));
+        }
+        self.menu = None;
+        cx.notify();
+    }
+
+    fn set_player(&mut self, view: Entity<PlayerView>, cx: &mut Context<Self>) {
+        self.retired_players.extend(self.player.take());
+        self.player_events = Some(cx.subscribe(&view, |this, _, _: &PlayerEvent, cx| {
+            this.retired_players.extend(this.player.take());
+            this.player_events = None;
+            this.focus_list = true;
+            cx.notify();
+        }));
+        self.player = Some(view);
+        self.focus_player = true;
+    }
+
+    /// A movie already playing in the pane moves to the whole window as it
+    /// is, rather than starting again. False when the pane is not playing `path`.
+    fn promote_pane_player(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let playing = self
+            .pane_player
+            .as_ref()
+            .is_some_and(|(have, view)| have == path && view.read(cx).started());
+        if !playing {
+            return false;
+        }
+        let (_, view) = self.pane_player.take().expect("checked above");
+        view.update(cx, |view, cx| view.make_full(cx));
+        self.set_player(view, cx);
+        self.menu = None;
+        cx.notify();
+        true
+    }
+
+    /// Shift-P: play or pause the movie in the preview pane.
+    fn play_in_pane(&mut self, _: &PlayInPane, _: &mut Window, cx: &mut Context<Self>) {
+        if self.typing() {
+            return;
+        }
+        if let Some((_, view)) = &self.pane_player {
+            view.update(cx, |view, cx| {
+                view.toggle_pause();
+                cx.notify();
+            });
+            return;
+        }
+        // A MEGA movie or an encrypted one has no still in the pane: nothing
+        // is read until asked.
+        let movie = self
+            .preview
+            .as_ref()
+            .filter(|state| self.preview_on && matches!(state.data, Some(Preview::Video)))
+            .map(|state| state.path.clone());
+        match movie {
+            Some(path) if crypt::is_encrypted_movie(&path) => self.play_encrypted(path, false, None, cx),
+            Some(path) if cloud::is_remote(&path) => self.stream_mega(path, false, cx),
+            _ => {
+                self.note = Some("Shift-P plays the movie under the cursor in the preview pane (v)".into());
+                self.error = None;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Keep the pane's player on the movie under the cursor, with a still
+    /// from it, and stop it when the pane shows something else.
+    fn sync_pane_player(&mut self, show: bool, cx: &mut Context<Self>) {
+        let state = self.preview.as_ref().filter(|_| show);
+        // While a row is still being read, what is there stays.
+        if state.is_some_and(|state| state.data.is_none()) {
+            return;
+        }
+        let movie = state.filter(|state| matches!(state.data, Some(Preview::Video)));
+        let keep = match (&self.pane_player, movie) {
+            (Some((have, _)), Some(state)) => *have == state.path,
+            (None, None) => true,
+            _ => false,
+        };
+        if keep {
+            return;
+        }
+        self.retired_players
+            .extend(self.pane_player.take().map(|(_, view)| view));
+        // No still for an encrypted movie: it would need the password.
+        let Some((path, local)) = movie
+            .filter(|state| !crypt::is_encrypted_movie(&state.path))
+            .and_then(|state| Some((state.path.clone(), state.local.clone()?)))
+        else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let palette = self.palette;
+        let view = cx.new(|cx| PlayerView::new(Media::File(local), name, palette, false, true, cx));
+        self.pane_player = Some((path, view));
+    }
+
     fn open_local_copy(&mut self, local: &Path, cx: &mut Context<Self>) {
         let spec = openers::file_extension(local).and_then(|ext| self.openers.get(&ext).cloned());
+        if spec.is_none() && player::is_video(local) {
+            self.show_player(local, Media::File(local.to_path_buf()), true, cx);
+            return;
+        }
         let result = match &spec {
             Some(spec) => openers::launch_spec(spec, local),
             None => fsops::open_with_system(local),
@@ -2828,7 +3497,7 @@ impl Browser {
                     cx,
                     |this, _window, cx| {
                         this.menu = None;
-                        this.mega.reload();
+                        this.reread_mega(cx);
                         cx.notify();
                     },
                 ))
@@ -3123,6 +3792,29 @@ impl Render for Browser {
         if show_preview {
             self.sync_preview(cx);
         }
+        self.sync_pane_player(show_preview && self.player.is_none(), cx);
+        for view in std::mem::take(&mut self.retired_players) {
+            view.update(cx, |view, _| view.release(window));
+        }
+        if std::mem::take(&mut self.focus_list) && self.player.is_none() {
+            self.focus.focus(window);
+        }
+        let palette = self.palette;
+        for view in self.player.iter().chain(self.pane_player.iter().map(|(_, view)| view)) {
+            view.update(cx, |view, _| view.set_palette(palette));
+        }
+        if std::mem::take(&mut self.focus_player) {
+            if let Some(view) = &self.player {
+                view.read(cx).focus_handle().focus(window);
+            }
+        }
+        if self.prompt.is_none() {
+            if let Some((path, full)) = self.pending_play_prompt.take() {
+                self.open_prompt(PromptKind::PlayPassword { path, full }, String::new(), 0, window, cx);
+            } else if let Some(transfer) = self.pending_encrypt.take() {
+                self.open_prompt(PromptKind::EncryptPassword(transfer), String::new(), 0, window, cx);
+            }
+        }
         if self.prompt.is_none() {
             if std::mem::take(&mut self.pending_mega_login) {
                 self.open_prompt(PromptKind::MegaEmail, String::new(), 0, window, cx);
@@ -3192,6 +3884,7 @@ impl Render for Browser {
             .on_action(cx.listener(Self::yank))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::paste_encrypted))
             .on_action(cx.listener(Self::copy_path))
             .on_action(cx.listener(Self::trash_action))
             .on_action(cx.listener(Self::delete_permanent))
@@ -3213,7 +3906,12 @@ impl Render for Browser {
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::show_properties))
             .on_action(cx.listener(Self::toggle_usage))
-            .on_action(cx.listener(Self::toggle_preview));
+            .on_action(cx.listener(Self::toggle_preview))
+            .on_action(cx.listener(Self::play_in_pane));
+        if let Some(view) = &self.player {
+            // The player has the whole window until it is closed.
+            return root.child(view.clone());
+        }
         if self.tabs.len() > 1 {
             root = root.child(self.render_tabs(cx));
         }
@@ -3780,6 +4478,18 @@ impl Browser {
                     facts.push(format!("{hidden} hidden"));
                 }
             }
+            Some(Preview::Video) => {
+                facts.push(
+                    state
+                        .path
+                        .extension()
+                        .map(|ext| format!("{} movie", ext.to_string_lossy().to_uppercase()))
+                        .unwrap_or_else(|| "Movie".into()),
+                );
+                if let Some((_, view)) = self.pane_player.as_ref().filter(|(have, _)| *have == state.path) {
+                    facts.extend(view.read(cx).facts());
+                }
+            }
             Some(Preview::Binary) => {
                 facts.push(openers::mime_type(&state.path).unwrap_or_else(|| "No preview".into()))
             }
@@ -3910,6 +4620,20 @@ impl Browser {
                         );
                     }
                     body.child(list)
+                }
+                Some(Preview::Video) => {
+                    match self.pane_player.as_ref().filter(|(have, _)| *have == state.path) {
+                        Some((_, view)) => body.child(div().size_full().child(view.clone())),
+                        None => body.child(div().p(px(14.)).text_color(rgb(c.dim)).child(
+                            if crypt::is_encrypted_movie(&state.path) {
+                                "An encrypted movie. Enter plays it with your password, without decrypting it to disk. Shift-P plays it here."
+                            } else if cloud::is_remote(&state.path) {
+                                "Enter plays this movie from MEGA without downloading it first. Shift-P plays it here."
+                            } else {
+                                "Enter plays this movie."
+                            },
+                        )),
+                    }
                 }
                 Some(Preview::Binary) => body.child(div().p(px(14.)).text_color(rgb(c.dim)).child(
                     "No preview for this kind of file. Enter opens it, i shows properties.",
@@ -4431,6 +5155,11 @@ impl Browser {
         };
         let c = self.palette;
         let theme_label = self.theme_label.clone();
+        let bar = if self.busy {
+            self.active_progress().and_then(|progress| progress.fraction())
+        } else {
+            None
+        };
 
         div()
             .flex()
@@ -4468,6 +5197,7 @@ impl Browser {
                     .items_center()
                     .gap(px(12.))
                     .flex_shrink_0()
+                    .when_some(bar, |row, fraction| row.child(progress_bar(fraction, c)))
                     .child(
                         div()
                             .text_color(rgb(if self.note.as_deref() == Some("Reading…") {
@@ -4956,7 +5686,12 @@ struct DragGhost {
 impl Render for DragGhost {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let copy = window.modifiers().control;
-        let verb = if copy { "Copy" } else { "Move" };
+        let verb = match (copy, window.modifiers().alt) {
+            (true, true) => "Encrypt a copy of",
+            (false, true) => "Encrypt and move",
+            (true, false) => "Copy",
+            (false, false) => "Move",
+        };
         let colors = self.colors;
         let border = if copy { colors.link } else { colors.accent };
         let mut ghost = div()
@@ -4997,6 +5732,35 @@ impl Render for DragGhost {
     }
 }
 
+/// The status bar's bar for a running transfer, with its percentage.
+fn progress_bar(fraction: f32, c: Palette) -> gpui::Div {
+    const WIDTH: f32 = 160.;
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .w(px(WIDTH))
+                .h(px(6.))
+                .rounded(px(3.))
+                .bg(rgb(c.line))
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(WIDTH * fraction.clamp(0., 1.)))
+                        .rounded(px(3.))
+                        .bg(rgb(c.accent)),
+                ),
+        )
+        .child(
+            div()
+                .text_color(rgb(c.muted))
+                .whitespace_nowrap()
+                .child(format!("{:.0}%", fraction * 100.)),
+        )
+}
+
 fn drag_label(paths: &[PathBuf]) -> String {
     match paths {
         [only] => only
@@ -5022,6 +5786,10 @@ where
     let mut element = element
         .on_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
             let copy = window.modifiers().control;
+            if window.modifiers().alt {
+                this.ask_encrypt(drag.paths.clone(), dest.clone(), copy, window, cx);
+                return;
+            }
             this.accept_drop(drag.paths.clone(), dest.clone(), copy, cx);
         }))
         .on_drop(
@@ -5029,6 +5797,10 @@ where
                 let paths = drag.paths().to_vec();
                 let ours = this.outgoing_drag.take().is_some_and(|out| out == paths);
                 let copy = !ours || window.modifiers().control;
+                if window.modifiers().alt {
+                    this.ask_encrypt(paths, external_dest.clone(), copy, window, cx);
+                    return;
+                }
                 this.accept_drop(paths, external_dest.clone(), copy, cx);
             }),
         );
@@ -5093,6 +5865,33 @@ fn place_usage(label: String, space: fsops::DiskSpace, c: Palette, active: bool)
 }
 
 /// What the preview pane shows for a MEGA path, and the local file behind it.
+/// Local files on their way into MEGA with a movie among them, or in one of
+/// the folders: these are encrypted by default.
+fn movies_for_mega(sources: &[PathBuf], dest: &Path) -> bool {
+    cloud::is_remote(dest)
+        && !sources.iter().any(|path| cloud::is_remote(path))
+        && crypt::has_movie(sources)
+}
+
+/// Where an encrypted file's bytes come from: the disk, the complete cached
+/// copy of a MEGA file, or MEGA itself (one API call). Blocking.
+fn encrypted_base(mega: &Mega, path: &Path) -> Result<SourceFactory, String> {
+    let local = if cloud::is_remote(path) {
+        let cache = cloud::cache_path(path);
+        let size = mega.stat(path).map(|item| item.size);
+        let cached = size.is_some() && std::fs::metadata(&cache).map(|meta| meta.len()).ok() == size;
+        if !cached {
+            return mega.open_stream(path);
+        }
+        cache
+    } else {
+        path.to_path_buf()
+    };
+    Ok(Arc::new(move || {
+        Ok(Box::new(player::FileSource::open(&local)?) as Box<dyn ByteSource>)
+    }))
+}
+
 fn mega_preview(mega: &Mega, path: &Path, show_hidden: bool) -> (Preview, Option<PathBuf>) {
     let Some(item) = mega.stat(path) else {
         return (Preview::Error("Not on MEGA".into()), None);
@@ -5126,7 +5925,10 @@ fn mega_preview(mega: &Mega, path: &Path, show_hidden: bool) -> (Preview, Option
         );
     }
     if item.size > cloud::PREVIEW_LIMIT {
-        return (Preview::Binary, None);
+        // A large movie is not downloaded for a still: it plays on request.
+        let movie = player::is_video(path) || crypt::is_encrypted_movie(path);
+        let kind = if movie { Preview::Video } else { Preview::Binary };
+        return (kind, None);
     }
     let local = cloud::cache_path(path);
     let cached = std::fs::metadata(&local).map(|meta| meta.len()).ok() == Some(item.size);
@@ -5190,6 +5992,37 @@ fn prompt_message(prompt: &PromptState) -> String {
         PromptKind::Delete { paths } => {
             format!("{}?   y confirm   n cancel", describe(paths, "Delete"))
         }
+        PromptKind::EncryptAsk { transfer, saved } => {
+            let keys = if *saved {
+                "y with saved password   o other password   f forget saved"
+            } else {
+                "y encrypt"
+            };
+            let verb = if transfer.copy { "Copy" } else { "Move" };
+            let into = transfer
+                .dest
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| transfer.dest.display().to_string());
+            format!(
+                "{} into {into}, encrypted with a password?   {keys}   n plain {}   esc cancel",
+                describe(&transfer.paths, verb),
+                verb.to_lowercase()
+            )
+        }
+        PromptKind::EncryptPassword(_) => format!(
+            "{}|   at least {} characters. Without it the .age files cannot be opened.",
+            "•".repeat(prompt.text.chars().count()),
+            crypt::MIN_PASSWORD
+        ),
+        PromptKind::EncryptRemember { .. } => {
+            "Remember this password on this computer, in the keyring?   y remember   n only this time   esc cancel"
+                .into()
+        }
+        PromptKind::EncryptRepeat { .. } => format!(
+            "{}|   once more, to be sure",
+            "•".repeat(prompt.text.chars().count())
+        ),
         PromptKind::LinkOpen { ext, .. } if prompt.text.is_empty() => {
             format!("command for .{ext}|")
         }
@@ -5197,6 +6030,13 @@ fn prompt_message(prompt: &PromptState) -> String {
             format!(
                 "{}|   for {email}. BeeFile keeps only the session, in your keyring.",
                 "•".repeat(prompt.text.chars().count())
+            )
+        }
+        PromptKind::PlayPassword { path, .. } => {
+            format!(
+                "{}|   of {}",
+                "•".repeat(prompt.text.chars().count()),
+                path.file_name().unwrap_or_default().to_string_lossy()
             )
         }
         PromptKind::MegaEmail if prompt.text.is_empty() => {

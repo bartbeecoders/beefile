@@ -8,7 +8,10 @@ use aes::Aes128;
 use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use cipher::generic_array::GenericArray;
-use cipher::{BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit, StreamCipher};
+use cipher::{
+    BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit, StreamCipher,
+    StreamCipherSeek,
+};
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac_array;
@@ -133,6 +136,51 @@ impl ClientBuilder {
 impl Default for ClientBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A file being read from some byte on, decrypted. See `Client::read_range`.
+pub struct RangeReader {
+    reader: Option<std::pin::Pin<Box<dyn AsyncRead + Send>>>,
+    ctr: ctr::Ctr128BE<Aes128>,
+    left: u64,
+}
+
+impl RangeReader {
+    /// `reader` gives the encrypted bytes of a file of `size` bytes, from
+    /// byte `start` on. `None` is a reader at the end.
+    pub fn new(
+        reader: Option<std::pin::Pin<Box<dyn AsyncRead + Send>>>,
+        key: &[u8; 16],
+        iv: &[u8; 8],
+        start: u64,
+        size: u64,
+    ) -> Result<Self> {
+        // The counter block is the file's 8 bytes, then the block number.
+        let mut file_iv = [0u8; 16];
+        file_iv[..8].copy_from_slice(iv);
+        let mut ctr = ctr::Ctr128BE::<Aes128>::new(key[..].into(), (&file_iv).into());
+        ctr.try_seek(start).map_err(|_| Error::InvalidResponseFormat)?;
+        Ok(Self {
+            reader,
+            ctr,
+            left: size.saturating_sub(start),
+        })
+    }
+
+    /// Reads up to `buf.len()` bytes. Zero means the end of the file.
+    pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(0);
+        };
+        let want = usize::try_from(self.left).unwrap_or(usize::MAX).min(buf.len());
+        if want == 0 {
+            return Ok(0);
+        }
+        let count = reader.read(&mut buf[..want]).await?;
+        self.ctr.apply_keystream(&mut buf[..count]);
+        self.left -= count as u64;
+        Ok(count)
     }
 }
 
@@ -662,9 +710,17 @@ impl Client {
                         (file_key.try_into().unwrap(), None, None)
                     };
 
+                    // BeeFile: a node whose attributes do not read is left out,
+                    // like one whose key does not decrypt, instead of failing
+                    // the whole file list.
                     let attrs = {
-                        let mut buffer = BASE64_URL_SAFE_NO_PAD.decode(&file.attr)?;
-                        NodeAttributes::decrypt_and_unpack(&aes_key, buffer.as_mut_slice())?
+                        let Ok(mut buffer) = BASE64_URL_SAFE_NO_PAD.decode(&file.attr) else {
+                            continue;
+                        };
+                        match NodeAttributes::decrypt_and_unpack(&aes_key, buffer.as_mut_slice()) {
+                            Ok(attrs) => attrs,
+                            Err(_) => continue,
+                        }
                     };
 
                     let fingerprint = attrs.extract_fingerprint();
@@ -683,7 +739,7 @@ impl Client {
                             .values()
                             .filter_map(|it| {
                                 let parent = it.parent.as_ref()?;
-                                (parent == &file.handle).then(|| file.handle.clone())
+                                (parent == &file.handle).then(|| it.handle.clone())
                             })
                             .collect(),
                         aes_key,
@@ -716,7 +772,7 @@ impl Client {
                             .values()
                             .filter_map(|it| {
                                 let parent = it.parent.as_ref()?;
-                                (parent == &file.handle).then(|| file.handle.clone())
+                                (parent == &file.handle).then(|| it.handle.clone())
                             })
                             .collect(),
                         aes_key: <_>::default(),
@@ -744,7 +800,7 @@ impl Client {
                             .values()
                             .filter_map(|it| {
                                 let parent = it.parent.as_ref()?;
-                                (parent == &file.handle).then(|| file.handle.clone())
+                                (parent == &file.handle).then(|| it.handle.clone())
                             })
                             .collect(),
                         aes_key: <_>::default(),
@@ -772,7 +828,7 @@ impl Client {
                             .values()
                             .filter_map(|it| {
                                 let parent = it.parent.as_ref()?;
-                                (parent == &file.handle).then(|| file.handle.clone())
+                                (parent == &file.handle).then(|| it.handle.clone())
                             })
                             .collect(),
                         aes_key: <_>::default(),
@@ -1022,7 +1078,7 @@ impl Client {
                                     .values()
                                     .filter_map(|it| {
                                         let parent = it.parent.as_ref()?;
-                                        (parent == &file.handle).then(|| file.handle.clone())
+                                        (parent == &file.handle).then(|| it.handle.clone())
                                     })
                                     .collect(),
                                 aes_key,
@@ -1148,8 +1204,9 @@ impl Client {
         })
     }
 
-    /// Downloads a file into the given writer.
-    pub async fn download_node<W: AsyncWrite>(&self, node: &Node, writer: W) -> Result<()> {
+    /// Asks MEGA where the file's bytes are. One API call; the address stays
+    /// valid for a while and serves any byte range, see `read_range`.
+    pub async fn download_url(&self, node: &Node) -> Result<String> {
         let responses = if let Some(download_id) = node.download_id() {
             let request = if node.handle.as_str() == download_id {
                 Request::Download {
@@ -1191,8 +1248,33 @@ impl Client {
             }
         };
 
-        let url =
-            Url::parse(format!("{0}/{1}-{2}", response.download_url, 0, response.size).as_str())?;
+        Ok(response.download_url.clone())
+    }
+
+    /// Reads the file from byte `start` to its end, decrypted, from an
+    /// address `download_url` gave. No API call. The integrity check of a
+    /// whole download is not possible on a part, so there is none.
+    pub async fn read_range(&self, url: &str, node: &Node, start: u64) -> Result<RangeReader> {
+        if start >= node.size {
+            return RangeReader::new(None, &node.aes_key, &node.aes_iv.unwrap_or_default(), 0, 0);
+        }
+        // MEGA's ranges name the last byte, not the one after it.
+        let url = Url::parse(format!("{0}/{1}-{2}", url, start, node.size - 1).as_str())?;
+        let reader = self.client.get(url).await?;
+        RangeReader::new(
+            Some(reader),
+            &node.aes_key,
+            &node.aes_iv.unwrap_or_default(),
+            start,
+            node.size,
+        )
+    }
+
+    /// Downloads a file into the given writer.
+    pub async fn download_node<W: AsyncWrite>(&self, node: &Node, writer: W) -> Result<()> {
+        let download_url = self.download_url(node).await?;
+
+        let url = Url::parse(format!("{0}/{1}-{2}", download_url, 0, node.size).as_str())?;
 
         let mut reader = self.client.get(url).await?.take(node.size);
 
@@ -1988,6 +2070,7 @@ impl Client {
                 EventResponseKind::NodeDeleted(event) => {
                     events.push(Event::NodeDeleted {
                         handle: event.handle,
+                        moved: event.mov == Some(1),
                     });
                 }
                 EventResponseKind::UnknownEvent => {
@@ -2093,6 +2176,7 @@ impl Client {
                 EventResponseKind::NodeDeleted(event) => {
                     events.push(Event::NodeDeleted {
                         handle: event.handle,
+                        moved: event.mov == Some(1),
                     });
                 }
                 EventResponseKind::UnknownEvent => {
@@ -2481,6 +2565,9 @@ pub enum Event {
     NodeDeleted {
         /// The handle of the deleted node.
         handle: String,
+        /// The node is being moved: a `NodeCreated` for it follows, and its
+        /// children stay. (BeeFile addition.)
+        moved: bool,
     },
 }
 
@@ -2768,6 +2855,11 @@ impl Nodes {
             return Err(Error::EventCursorMismatch);
         }
 
+        // BeeFile: MEGA sends a move as a delete marked `m: 1`, then a create
+        // of the same node in its new place. Deleting the node for real would
+        // drop everything under a moved folder, so it is only detached, and
+        // dropped at the end if it never came back (moved out of reach).
+        let mut detached = Vec::new();
         for event in events.events {
             match event {
                 Event::NodeCreated { nodes } => {
@@ -2778,9 +2870,18 @@ impl Nodes {
                 Event::NodeUpdated { attrs } => {
                     self.update_node_attributes(attrs);
                 }
-                Event::NodeDeleted { handle } => {
+                Event::NodeDeleted { handle, moved: true } => {
+                    self.detach_node(&handle);
+                    detached.push(handle);
+                }
+                Event::NodeDeleted { handle, moved: false } => {
                     self.delete_node(&handle);
                 }
+            }
+        }
+        for handle in detached {
+            if self.nodes.get(&handle).is_some_and(|node| node.parent.is_none()) {
+                self.delete_node(&handle);
             }
         }
 
@@ -2792,15 +2893,19 @@ impl Nodes {
     }
 
     pub(crate) fn insert_event_node(&mut self, node: EventNode) {
-        // compute new children for this node.
-        let children = self
+        // BeeFile: a node that is already known (a move) keeps its children,
+        // and nodes that name it as their parent are its children. Upstream
+        // pushed the node's own handle here instead of the child's.
+        let mut children: Vec<String> = self
             .nodes
-            .values()
-            .filter_map(|it| {
-                let parent = it.parent.as_ref()?;
-                (parent == &node.handle).then(|| node.handle.clone())
-            })
-            .collect();
+            .get(&node.handle)
+            .map(|old| old.children.clone())
+            .unwrap_or_default();
+        for it in self.nodes.values() {
+            if it.parent.as_deref() == Some(node.handle.as_str()) && !children.contains(&it.handle) {
+                children.push(it.handle.clone());
+            }
+        }
 
         let new_node = Node {
             name: node.name,
@@ -2833,9 +2938,11 @@ impl Nodes {
 
         let maybe_old_node = self.nodes.insert(new_node.handle.clone(), new_node);
 
-        // Remove this node from its old parent's children.
+        // Remove this node from its old parent's children, unless that is
+        // also its new parent.
         if let Some(old_node) = maybe_old_node {
-            if let Some(parent_handle) = old_node.parent() {
+            let new_parent = self.nodes.get(&old_node.handle).and_then(|it| it.parent.clone());
+            if let Some(parent_handle) = old_node.parent().filter(|old| Some(*old) != new_parent.as_deref()) {
                 if let Some(parent_node) = self.nodes.get_mut(parent_handle) {
                     let maybe_position = parent_node
                         .children
@@ -2861,6 +2968,17 @@ impl Nodes {
         node.created_at = attrs.created_at;
         node.modified_at = attrs.modified_at;
         node.attrs = attrs.attrs;
+    }
+
+    /// Take a node out of its parent's children, keeping it and its subtree.
+    /// (BeeFile addition.)
+    pub(crate) fn detach_node(&mut self, handle: &str) {
+        let Some(parent_handle) = self.nodes.get_mut(handle).and_then(|node| node.parent.take()) else {
+            return;
+        };
+        if let Some(parent_node) = self.nodes.get_mut(&parent_handle) {
+            parent_node.children.retain(|it| it != handle);
+        }
     }
 
     pub(crate) fn delete_node(&mut self, handle: &str) {
@@ -2958,4 +3076,137 @@ fn batch_results(responses: &[Response], expected: usize) -> Vec<Result<()>> {
         results.push(Err(Error::InvalidResponseType));
     }
     results
+}
+
+#[cfg(test)]
+mod beefile_event_tests {
+    use super::*;
+
+    fn node(handle: &str, parent: Option<&str>, kind: NodeKind) -> Node {
+        Node {
+            name: handle.to_string(),
+            handle: handle.to_string(),
+            owner: "me".into(),
+            size: 0,
+            kind,
+            parent: parent.map(str::to_string),
+            children: Vec::new(),
+            aes_key: [0; 16],
+            aes_iv: None,
+            condensed_mac: None,
+            sparse_checksum: None,
+            created_at: None,
+            modified_at: None,
+            download_id: None,
+            thumbnail_handle: None,
+            preview_image_handle: None,
+            attrs: HashMap::new(),
+        }
+    }
+
+    fn event_node(handle: &str, parent: &str, kind: NodeKind) -> EventNode {
+        EventNode {
+            name: handle.to_string(),
+            handle: handle.to_string(),
+            owner: "me".into(),
+            size: 0,
+            kind,
+            parent: Some(parent.to_string()),
+            aes_key: [0; 16],
+            aes_iv: None,
+            condensed_mac: None,
+            checksum: None,
+            created_at: None,
+            modified_at: None,
+            download_id: None,
+            thumbnail_handle: None,
+            preview_image_handle: None,
+            attrs: HashMap::new(),
+        }
+    }
+
+    /// root / a / album / photo, and root / b.
+    fn tree() -> Nodes {
+        let mut nodes = HashMap::new();
+        for (handle, parent, kind) in [
+            ("root", None, NodeKind::Root),
+            ("a", Some("root"), NodeKind::Folder),
+            ("b", Some("root"), NodeKind::Folder),
+            ("album", Some("a"), NodeKind::Folder),
+            ("photo", Some("album"), NodeKind::File),
+        ] {
+            nodes.insert(handle.to_string(), node(handle, parent, kind));
+        }
+        let parents: Vec<(String, String)> = nodes
+            .values()
+            .filter_map(|n| Some((n.parent.clone()?, n.handle.clone())))
+            .collect();
+        for (parent, child) in parents {
+            nodes.get_mut(&parent).unwrap().children.push(child);
+        }
+        Nodes::new(nodes, "sn0".into(), None)
+    }
+
+    fn batch(events: Vec<Event>, from: &str, to: &str) -> EventBatch {
+        EventBatch::new(events, from.into(), to.into())
+    }
+
+    #[test]
+    fn a_moved_folder_keeps_its_contents() {
+        let mut nodes = tree();
+        nodes
+            .apply_events(batch(
+                vec![
+                    Event::NodeDeleted { handle: "album".into(), moved: true },
+                    Event::NodeCreated { nodes: vec![event_node("album", "b", NodeKind::Folder)] },
+                ],
+                "sn0",
+                "sn1",
+            ))
+            .unwrap();
+        assert_eq!(nodes.nodes["album"].parent.as_deref(), Some("b"));
+        assert_eq!(nodes.nodes["album"].children, vec!["photo".to_string()]);
+        assert!(nodes.nodes["a"].children.is_empty());
+        assert_eq!(nodes.nodes["b"].children, vec!["album".to_string()]);
+        assert!(nodes.nodes.contains_key("photo"));
+        assert_eq!(nodes.event_cursor(), "sn1");
+    }
+
+    #[test]
+    fn a_real_delete_and_a_move_out_of_reach_drop_the_subtree() {
+        let mut nodes = tree();
+        nodes
+            .apply_events(batch(
+                vec![Event::NodeDeleted { handle: "album".into(), moved: true }],
+                "sn0",
+                "sn1",
+            ))
+            .unwrap();
+        assert!(!nodes.nodes.contains_key("album") && !nodes.nodes.contains_key("photo"));
+
+        let mut nodes = tree();
+        nodes
+            .apply_events(batch(
+                vec![Event::NodeDeleted { handle: "a".into(), moved: false }],
+                "sn0",
+                "sn1",
+            ))
+            .unwrap();
+        assert!(!nodes.nodes.contains_key("photo"));
+        assert_eq!(nodes.nodes["root"].children, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn a_node_sent_again_in_place_stays_listed() {
+        let mut nodes = tree();
+        nodes
+            .apply_events(batch(
+                vec![Event::NodeCreated { nodes: vec![event_node("album", "a", NodeKind::Folder)] }],
+                "sn0",
+                "sn1",
+            ))
+            .unwrap();
+        assert_eq!(nodes.nodes["a"].children, vec!["album".to_string()]);
+        assert_eq!(nodes.nodes["album"].children, vec!["photo".to_string()]);
+    }
 }

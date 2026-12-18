@@ -1,0 +1,10 @@
+Add a mcp server to beefile. I want AI agents (like claude code or grok) have access to the files so I can ask for work like:
+
+copy the all images from /run/media/bart/Docs/Docs/Fotos, upload them to Mega, but do a complete cleanup, reorg.
+Order by year/month
+remove duplicates
+add metadata etc
+
+Lets do a test, take the 3 oldest foto folders from /run/media/bart/Docs/Docs/Fotos and upload them to mega.
+In a new folder called: Fotos
+organize by date and anotate and tag the folders (not the files)

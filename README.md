@@ -33,7 +33,7 @@ The Wayland app id is `BeeFile`, so a Hyprland rule can match it by that name.
 | --- | --- |
 | `j` `k` or arrows | Move |
 | `h` `←` Backspace | Parent |
-| `l` `→` Enter | Open a folder, or open a file with its linked app. Otherwise `xdg-open` |
+| `l` `→` Enter | Open a folder, play a movie, or open a file with its linked app. Otherwise `xdg-open` |
 | `g g` / `G` | Top / bottom |
 | `[` `]` | Back / forward |
 | `~` | Home |
@@ -48,6 +48,7 @@ The Wayland app id is `BeeFile`, so a Hyprland rule can match it by that name.
 | Right-click a file | Open a text file in BeeNote, link its extension to an app, or copy its path. Enter uses the link |
 | `Y` or Ctrl-C | Copy the path of the file under the cursor. Also in the right-click menu |
 | `v` | Show or hide the preview pane |
+| Shift-P | Play or pause the movie in the preview pane |
 | `i` or Alt-Enter | Properties: kind, size (a folder is counted in the background), permissions, owner, times. Also in the right-click menu |
 | `d` or Delete | Trash |
 | Shift-D or Shift-Delete | Delete permanently, after confirm |
@@ -72,6 +73,30 @@ BeeFile will not trash or delete `/`, your home directory, or a top-level direct
 
 Places on the left include Home, the usual XDG folders that exist, `/`, and each mount under `/run/media/$USER`. Favorites are listed under Places once you add one. They are stored one path per line in `~/.config/beefile/favorites`, or under `$XDG_CONFIG_HOME` when that is set. Extension links live in `~/.config/beefile/openers`: one line is the extension, a tab, then a desktop id such as `imv.desktop` or a command. `%f` in a command is the file. The tab bar appears above the path bar once a second tab is open. Each tab keeps its own folder, history, cursor, marks, filter, and sort. Drag files over a tab to switch to it, then drop them on a folder there, or drop them on the tab itself to move them into its folder. Hold Ctrl to copy. Root and each drive under Media show how full they are: a percentage, a bar that runs from green when empty to red when full, and the free space. The path bar is clickable. A dot marks a selected file. Folder names use the accent color. Symlinks use the link color.
 
+## Movies
+
+Enter on a movie (`mkv`, `mp4`, `m4v`, `webm`, `avi`, `mov`, `mpg`, `ts`, `m2ts`, `wmv`, `flv`, `ogv`, `3gp`, `vob`) plays it inside BeeFile's window. Link the extension to an app from the right-click menu to open it there instead.
+
+| Key | Action |
+| --- | --- |
+| Space, or click the picture | Pause or play |
+| `←` `→` | Back or forward 5 s, to the nearest keyframe. With Shift, 1 minute |
+| `↑` `↓`, or the scroll wheel | Volume |
+| `m` | Mute |
+| `s` / `a` | Next subtitle track / next audio track |
+| `f`, Enter, or double-click | Fullscreen. The controls hide after 3 s without the mouse |
+| `,` `.` | One frame back / forward |
+| Home | Back to the start |
+| Esc or `q` | Leave fullscreen, then close the player |
+
+Click or drag on the bar to seek. The lighter part of the bar is what has been read ahead. Closing a movie more than 30 s from either end saves the place, and the next Enter continues there. A subtitle file beside the movie with a matching name is picked up.
+
+A movie that BeeFile encrypted (`Heat.mkv.age`, see Alt-`p`) plays the same way, from disk or straight from MEGA. It is never decrypted to disk: age seals the file in 64 KiB chunks, so the player decrypts only the chunks it reads, and seeking works. BeeFile tries the password saved in your keyring first and asks for one when that does not open the file. A typed password is used for that movie only and is not saved. Opening takes about a second longer, the time to derive the key. An encrypted movie has no still in the preview pane.
+
+The preview pane shows a still from 10% into the movie under the cursor, with its size, length and codecs. Shift-P or a click plays it there, and Enter then moves it to the whole window without starting over.
+
+Playback is [mpv](https://mpv.io)'s, through libmpv (the `mpv` package, part of Omarchy): it decodes, on the GPU when it can, and draws the subtitles. BeeFile gets each picture as pixels and paints it, which costs about a third of a CPU core for 1080p. While a movie plays, `systemd-inhibit` keeps the screen from going idle. Saved places are in `~/.local/state/beefile/watch-later`.
+
 ## MEGA
 
 **MEGA** under Cloud in the sidebar opens your MEGA Cloud Drive. The first time, BeeFile asks for your email, your password (shown as dots), and a 2FA code if the account uses one. It keeps only the session, in your desktop keyring (`secret-tool`, service `mega`), never the password. Later starts resume that session.
@@ -81,8 +106,9 @@ The first connection reads the whole file list (about 13 s for 64,000 items). Be
 MEGA folders work like local ones:
 
 - Browse, sort, filter, tabs, disk usage (`u`, instant, sizes come from the list) and the preview pane. Text and images up to 16 MB are downloaded to `~/.cache/beefile/mega` to preview.
-- Enter on a file downloads it to the cache and opens it.
+- Enter on a file downloads it to the cache and opens it. A movie is not downloaded: it starts playing at once, and seeking reads only the part needed. That takes one request to MEGA's API for each movie opened. In the preview pane a MEGA movie over 16 MB gets no still, since nothing is read from MEGA until you press Enter or Shift-P.
 - `y` / `x` then `p`, or drag and drop, copy and move between MEGA and local folders in both directions, and within MEGA. Downloads run four files at a time. Moving across ends with the originals in MEGA's Rubbish Bin or the desktop Trash, never deleted outright. Names already taken at the destination are skipped.
+- Movies copied or moved into MEGA are encrypted by default, by paste or by drop: `Heat.mkv` arrives as `Heat.mkv.age`, sealed with the password saved in your keyring. With no saved password BeeFile asks for one first. Only movies are sealed. Subtitles, covers and files that are `.age` already arrive as they are, also inside a folder you copy. Enter plays the encrypted movie from MEGA (see Movies). For a plain copy, paste with Alt-`p` or hold Alt while dropping, then answer `n`. The sealed copy is made in `~/.cache/beefile/mega` before it is uploaded, so that disk needs room for it. A name already on MEGA stops the transfer before anything is uploaded.
 - `n` / `N` make a file or folder, `r` renames, `d` moves to MEGA's Rubbish Bin, `D` deletes for good, `i` shows properties with the folder total.
 - Dragging MEGA files into another app hands over the cached copies. Files not cached yet are downloaded first; drag again once that is done.
 - The status bar shows transfers as they run: files, bytes and speed.

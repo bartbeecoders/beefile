@@ -25,6 +25,7 @@ fail() {
 command -v cargo >/dev/null || fail "cargo is not on PATH"
 command -v jq >/dev/null || fail "jq is not on PATH"
 command -v omarchy >/dev/null || fail "omarchy is not on PATH"
+pkg-config --exists mpv || fail "libmpv is missing (the movie player needs it): sudo pacman -S mpv"
 [[ -f $plugin_src/manifest.json ]] || fail "missing $plugin_src/manifest.json"
 
 echo "==> Checking the plugin"

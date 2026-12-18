@@ -26,6 +26,8 @@ pub enum Preview {
         truncated: bool,
     },
     Image,
+    /// A movie. The pane plays it with the player, see `playerview`.
+    Video,
     Folder {
         /// Name, and whether it is a folder. Folders first, then by name.
         names: Vec<(String, bool)>,
@@ -51,6 +53,9 @@ pub fn load(path: &Path, show_hidden: bool) -> Preview {
     }
     if is_image(path) {
         return Preview::Image;
+    }
+    if crate::player::is_video(path) || crate::crypt::is_encrypted_movie(path) {
+        return Preview::Video;
     }
     if !openers::is_text_file(path) {
         return Preview::Binary;
