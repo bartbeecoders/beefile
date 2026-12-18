@@ -19,6 +19,7 @@ use crate::crypt;
 use crate::format::{self, Crumb};
 use crate::fsops::{self, Place};
 use crate::model::{self, Kind, Listing, SortKey};
+use crate::names;
 use crate::openers;
 use crate::player::{self, ByteSource, Media, SourceFactory};
 use crate::playerview::{PlayerEvent, PlayerView};
@@ -233,6 +234,10 @@ enum PromptKind {
     EncryptRemember { transfer: Transfer, password: String },
     /// The password of an encrypted movie, to play it.
     PlayPassword { path: PathBuf, full: bool },
+    /// Scrambling MEGA names needs a saved password: choose one. Then turn
+    /// scrambling on (`turn_on`) and scramble `paths`.
+    NamesPassword { paths: Vec<PathBuf>, turn_on: bool },
+    NamesRepeat { paths: Vec<PathBuf>, turn_on: bool, password: String },
 }
 
 /// A copy or move waiting for the encryption question.
@@ -274,6 +279,8 @@ impl PromptKind {
             Self::EncryptRemember { .. } => "Remember",
             Self::EncryptPassword(_) | Self::PlayPassword { .. } => "Password",
             Self::EncryptRepeat { .. } => "Repeat password",
+            Self::NamesPassword { .. } => "Name password",
+            Self::NamesRepeat { .. } => "Repeat password",
         }
     }
 }
@@ -470,6 +477,8 @@ pub struct Browser {
     divider_drag: Option<Divider>,
     /// MEGA cloud storage. Its folders are `mega:` paths.
     mega: Arc<Mega>,
+    /// New names on MEGA are scrambled (names.rs).
+    scramble_names: bool,
     /// Last MEGA status seen, to report a change once.
     mega_seen: cloud::Status,
     /// Set when MEGA has no saved session: the next render asks for a login.
@@ -608,6 +617,7 @@ impl Browser {
             layout_file: fsops::config_dir().join("layout"),
             divider_drag: None,
             mega: Arc::new(mega),
+            scramble_names: names::scramble_on(),
             mega_seen: cloud::Status::Off { saved: false },
             pending_mega_login: false,
             mega_login: None,
@@ -1392,6 +1402,51 @@ impl Browser {
                     self.open_prompt(kind, String::new(), 0, window, cx);
                 }
             }
+            PromptKind::NamesPassword { paths, turn_on } => {
+                if prompt.text.chars().count() < crypt::MIN_PASSWORD {
+                    self.error = Some(format!(
+                        "The password needs at least {} characters",
+                        crypt::MIN_PASSWORD
+                    ));
+                    cx.notify();
+                    return;
+                }
+                self.error = None;
+                self.close_prompt(false, window);
+                let kind = PromptKind::NamesRepeat { paths, turn_on, password: prompt.text };
+                self.open_prompt(kind, String::new(), 0, window, cx);
+            }
+            PromptKind::NamesRepeat { paths, turn_on, password } => {
+                self.close_prompt(false, window);
+                if prompt.text != password {
+                    self.error = Some("The passwords differ. Type it again.".into());
+                    let kind = PromptKind::NamesPassword { paths, turn_on };
+                    self.open_prompt(kind, String::new(), 0, window, cx);
+                    return;
+                }
+                self.error = None;
+                self.saved_password = Some(password.clone());
+                let mega = Arc::clone(&self.mega);
+                let label = if paths.is_empty() { "Saving the password…" } else { "Scrambling names…" };
+                if turn_on {
+                    self.scramble_names = true;
+                }
+                self.spawn_cancellable(cx, label, false, move || {
+                    crypt::save_password(&password)
+                        .map_err(|err| format!("The password was not saved: {err}"))?;
+                    mega.refresh_names();
+                    let mut message = "Password saved in the keyring".to_string();
+                    if turn_on {
+                        names::set_scramble(true)
+                            .map_err(|err| format!("Could not turn scrambling on: {err}"))?;
+                        message.push_str(". New names on MEGA are scrambled");
+                    }
+                    if !paths.is_empty() {
+                        message = format!("{message}. {}", mega.set_scrambled(&paths, true)?);
+                    }
+                    Ok(message)
+                });
+            }
             PromptKind::LinkOpen { path, ext } => {
                 let spec = prompt.text.trim().to_string();
                 self.close_prompt(false, window);
@@ -1980,12 +2035,16 @@ impl Browser {
         self.work_progress = Some(Arc::clone(&progress));
         // Saving runs first, with the work, off the UI thread. A failure is
         // reported after the result, not fatal.
+        let names_mega = Arc::clone(&self.mega);
         let save = move |password: &str| -> String {
             if !remember {
                 return String::new();
             }
             match crypt::save_password(password) {
-                Ok(()) => ". Password saved in the keyring".into(),
+                Ok(()) => {
+                    names_mega.refresh_names();
+                    ". Password saved in the keyring".into()
+                }
                 Err(err) => format!(". The password was not saved: {err}"),
             }
         };
@@ -3350,6 +3409,8 @@ impl Browser {
             let rename_path = path.to_path_buf();
             let trash_path = path.to_path_buf();
             let props_path = path.to_path_buf();
+            let scramble_path = path.to_path_buf();
+            let unscramble_path = path.to_path_buf();
             panel = panel
                 .child(menu_action(
                     "mega-open",
@@ -3431,6 +3492,36 @@ impl Browser {
                     },
                 ))
                 .child(menu_action(
+                    "mega-scramble",
+                    if item.is_dir {
+                        "Scramble names on MEGA, with all inside".to_string()
+                    } else {
+                        "Scramble name on MEGA".to_string()
+                    },
+                    c.select,
+                    cx,
+                    move |this, window, cx| {
+                        this.menu = None;
+                        let paths = this.mega_menu_paths(&scramble_path);
+                        this.scramble_items(paths, true, window, cx);
+                    },
+                ))
+                .child(menu_action(
+                    "mega-unscramble",
+                    if item.is_dir {
+                        "Unscramble names on MEGA, with all inside".to_string()
+                    } else {
+                        "Unscramble name on MEGA".to_string()
+                    },
+                    c.select,
+                    cx,
+                    move |this, window, cx| {
+                        this.menu = None;
+                        let paths = this.mega_menu_paths(&unscramble_path);
+                        this.scramble_items(paths, false, window, cx);
+                    },
+                ))
+                .child(menu_action(
                     "mega-properties",
                     "Properties  ·  i".to_string(),
                     c.select,
@@ -3443,6 +3534,46 @@ impl Browser {
             panel = self.new_items(panel, cx).child(menu_rule(c.line));
         }
         self.mega_account_items(panel, cx)
+    }
+
+    /// Turn scrambling of new MEGA names on or off. On needs a saved
+    /// password: without one, ask for it first.
+    fn toggle_scramble(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.scramble_names;
+        if on && self.saved_password.is_none() {
+            self.note = Some("Scrambled names need a password. Choose one; it is saved in the keyring.".into());
+            let kind = PromptKind::NamesPassword { paths: Vec::new(), turn_on: true };
+            self.open_prompt(kind, String::new(), 0, window, cx);
+            return;
+        }
+        match names::set_scramble(on) {
+            Ok(()) => {
+                self.scramble_names = on;
+                self.error = None;
+                self.note = Some(if on {
+                    "New files and folders on MEGA get scrambled names. BeeFile shows them readable. \
+                     Existing ones: right-click, Scramble."
+                        .into()
+                } else {
+                    "New names on MEGA stay readable. Scrambled ones stay scrambled.".into()
+                });
+            }
+            Err(err) => self.error = Some(format!("Could not save the setting: {err}")),
+        }
+        cx.notify();
+    }
+
+    /// Scramble or unscramble the names of MEGA items and all inside them.
+    fn scramble_items(&mut self, paths: Vec<PathBuf>, scramble: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if scramble && self.saved_password.is_none() {
+            self.note = Some("Scrambled names need a password. Choose one; it is saved in the keyring.".into());
+            let kind = PromptKind::NamesPassword { paths, turn_on: false };
+            self.open_prompt(kind, String::new(), 0, window, cx);
+            return;
+        }
+        let mega = Arc::clone(&self.mega);
+        let label = if scramble { "Scrambling names on MEGA…" } else { "Unscrambling names on MEGA…" };
+        self.spawn_cancellable(cx, label, false, move || mega.set_scrambled(&paths, scramble));
     }
 
     /// The marked items when the menu's item is one of them, else that item.
@@ -3499,6 +3630,20 @@ impl Browser {
                         this.menu = None;
                         this.reread_mega(cx);
                         cx.notify();
+                    },
+                ))
+                .child(menu_action(
+                    "mega-scramble-setting",
+                    if self.scramble_names {
+                        "✓ Scramble names of new items on MEGA".to_string()
+                    } else {
+                        "Scramble names of new items on MEGA".to_string()
+                    },
+                    c.select,
+                    cx,
+                    |this, window, cx| {
+                        this.menu = None;
+                        this.toggle_scramble(window, cx);
                     },
                 ))
                 .child(menu_action(
@@ -6019,9 +6164,14 @@ fn prompt_message(prompt: &PromptState) -> String {
             "Remember this password on this computer, in the keyring?   y remember   n only this time   esc cancel"
                 .into()
         }
-        PromptKind::EncryptRepeat { .. } => format!(
+        PromptKind::EncryptRepeat { .. } | PromptKind::NamesRepeat { .. } => format!(
             "{}|   once more, to be sure",
             "•".repeat(prompt.text.chars().count())
+        ),
+        PromptKind::NamesPassword { .. } => format!(
+            "{}|   at least {} characters. It scrambles MEGA names and seals movies; keep it, or the names cannot be read.",
+            "•".repeat(prompt.text.chars().count()),
+            crypt::MIN_PASSWORD
         ),
         PromptKind::LinkOpen { ext, .. } if prompt.text.is_empty() => {
             format!("command for .{ext}|")

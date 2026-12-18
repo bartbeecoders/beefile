@@ -3,6 +3,7 @@ mod cloud;
 mod crypt;
 mod format;
 mod mcp;
+mod names;
 mod media;
 mod fsops;
 mod model;
