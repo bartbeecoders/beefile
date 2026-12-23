@@ -280,7 +280,14 @@ fn copy_plain(src: &Path, out: &Path) -> Result<(), String> {
     if fs::hard_link(src, out).is_ok() {
         return Ok(());
     }
-    fs::copy(src, out).map(|_| ()).map_err(|err| msg("Copying", src, err))
+    let (part, file) = fsops::create_part(out)?;
+    drop(file);
+    let copied = fs::copy(src, &part).map_err(|err| msg("Copying", src, err));
+    if let Err(err) = copied {
+        let _ = fs::remove_file(&part);
+        return Err(err);
+    }
+    fsops::finish_part(&part, out)
 }
 
 fn encrypt_checked(
@@ -290,17 +297,29 @@ fn encrypt_checked(
     verify: bool,
     progress: &Arc<Progress>,
 ) -> Result<(), String> {
-    let digest = encrypt_file(src, out, password, Some(progress))?;
-    if verify && decrypt_digest(out, password, Some(progress))? != digest {
-        return Err(format!("{}: the encrypted copy did not read back the same", src.display()));
+    // Written as a part file, renamed once whole and checked: a closed
+    // BeeFile or a crash never leaves a cut-off `.age` under the real name.
+    let part = fsops::part_path(out);
+    let result = (|| {
+        let digest = encrypt_file(src, out, &part, password, Some(progress))?;
+        if verify && decrypt_digest(&part, password, Some(progress))? != digest {
+            return Err(format!("{}: the encrypted copy did not read back the same", src.display()));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&part);
+        return result;
     }
-    Ok(())
+    fsops::finish_part(&part, out)
 }
 
 /// Encrypt one file; returns the SHA-256 of what was read.
+/// The encrypted bytes go to `part`; `out` is checked to be free.
 fn encrypt_file(
     src: &Path,
     out: &Path,
+    part: &Path,
     password: &str,
     progress: Option<&Arc<Progress>>,
 ) -> Result<[u8; 32], String> {
@@ -314,7 +333,8 @@ fn encrypt_file(
         hash: Sha256::new(),
         progress: progress.cloned(),
     };
-    let file = File::create_new(out).map_err(|err| msg("Writing", out, err))?;
+    let (created, file) = fsops::create_part(out)?;
+    debug_assert_eq!(created, part);
     let mut writer = encryptor
         .wrap_output(io::BufWriter::new(file))
         .map_err(|err| msg("Writing", out, err))?;

@@ -59,7 +59,10 @@ The Wayland app id is `BeeFile`, so a Hyprland rule can match it by that name.
 | `.` or Ctrl-H | Show or hide hidden files |
 | `s` / `S` | Change sort column / reverse |
 | `t` | Cycle color theme |
+| `Shift-T` | Tasks: everything running in the background (also click "N tasks" in the status bar) |
 | `u` | Disk usage: show folder sizes and tint rows green (small) to red (largest) |
+| `Shift-V` | Slideshow of the photos in this folder, or of the marked ones |
+| `Shift-I` | iPhone on USB: import its new photos to MEGA |
 | `?` | Help inside the window |
 | `q` or Ctrl-Q | Quit |
 
@@ -97,6 +100,22 @@ The preview pane shows a still from 10% into the movie under the cursor, with it
 
 Playback is [mpv](https://mpv.io)'s, through libmpv (the `mpv` package, part of Omarchy): it decodes, on the GPU when it can, and draws the subtitles. BeeFile gets each picture as pixels and paints it, which costs about a third of a CPU core for 1080p. While a movie plays, `systemd-inhibit` keeps the screen from going idle. Saved places are in `~/.local/state/beefile/watch-later`.
 
+## Slideshow
+
+A folder with photos shows **▶ Slideshow** at the right of the path bar. Click it, or press `Shift-V`. It starts fullscreen at the photo under the cursor and goes through the list as it is sorted and filtered, around and around. Mark two or more photos to see only those. It works for local folders, an iPhone and MEGA, with JPEG, HEIC, AVIF, PNG, WebP, GIF (first picture), BMP and TIFF. Videos are left out.
+
+| Key | Action |
+| --- | --- |
+| Space, or click | Pause or play |
+| `←` `→` | Previous / next |
+| `↑` `↓` | Slower / faster, from 2 s to 1 minute. It starts at 5 s |
+| `s` | Shuffle, or back in order |
+| Home | First photo |
+| `f`, Enter | Fullscreen or in the window |
+| Esc or `q` | Close, with the cursor on the photo last shown |
+
+Photos are turned upright and scaled to the screen, one ahead of time. The screen stays on while it plays. Photos on MEGA are downloaded one at a time to the preview cache (`~/.cache/beefile/mega`), so a second round reads nothing from MEGA. After three photos in a row that cannot be read it stops.
+
 ## MEGA
 
 **MEGA** under Cloud in the sidebar opens your MEGA Cloud Drive. The first time, BeeFile asks for your email, your password (shown as dots), and a 2FA code if the account uses one. It keeps only the session, in your desktop keyring (`secret-tool`, service `mega`), never the password. Later starts resume that session.
@@ -119,6 +138,27 @@ Right-click a MEGA item for these actions, or MEGA in the sidebar to read the fi
 **MEGA only through Mullvad VPN.** Right-click MEGA in the sidebar and turn this on to keep all traffic to MEGA inside the [Mullvad](https://mullvad.net) tunnel. That covers the window, movie streaming and the MCP server. When BeeFile connects to MEGA, it first connects Mullvad if it is not connected yet (`mullvad connect`, up to 30 s). Every MEGA connection is then bound to the tunnel's interface (`wg0-mullvad`). BeeFile also checks that the tunnel is there before each request. While it is down, nothing goes to MEGA, not even a DNS lookup: actions fail with a message, and the change feed waits and resumes once the tunnel is back. Turning the option on or off while connected switches over at once, with one request to MEGA to resume the session. Mullvad's Linux app can only exclude apps from the tunnel, not send just one app through it, so while Mullvad is connected the whole computer uses it. BeeFile never disconnects Mullvad. The setting is in `~/.config/beefile/mega-vpn`.
 
 `vendor/mega` is the `mega` crate 0.8.0 with these changes: it answers MEGA's proof-of-work check (HTTP 402 with `X-Hashcash`, ported from the official MEGA SDK), `Node` is `Clone`, the client can wait for the change feed and end a session without exclusive access, uploads and new folders can target a parent by handle and return the new handle, `Node`/`Nodes` are serializable for the tree cache, a node can carry a display name besides the stored one (for scrambled names), many nodes can be renamed in one call, and an HTTP gate (`GatedHttp`) can refuse requests before they are sent. `tools/mega-probe` is the test tool used to choose the crate.
+
+## iPhone photos to MEGA
+
+Plug in an iPhone or iPad and unlock it. It shows under Phone in the sidebar. The first time, tap **Trust** on the phone.
+
+- Click the phone to browse its photos like any folder, for instance to copy some to this computer.
+- **Import to MEGA** (or `Shift-I`) counts what is new, then asks for the MEGA folder. Enter starts. It suggests the folder used last, or the one of the newest photo import plan.
+
+Photos go to `{year}/{month}` as `2018-04-22_080152_IMG_0075.heic`, straight from the phone, so this disk needs no room for them. Nothing on the phone is changed or deleted. What is taken: the camera roll, both halves of Live Photos (under the same date), iCloud photos from other devices that are stored on the phone, and the edited version of an edited photo next to its original (`…_edited`).
+
+A second import only takes what is new. BeeFile logs each uploaded photo in `~/.local/state/beefile/phone/`, so a photo you later delete from MEGA does not come back; delete the log to start over. A photo that is not in the log but is in the chosen MEGA folder, with the same original name and size, is not sent again. A different photo with the same name gets a number.
+
+The import is a process of its own. It goes on when the window closes, keeps the computer awake, shows on the Tasks page (`Shift-T`), where it can be stopped, and sends a notification at the end. Keep the phone connected. If it is unplugged, or the import is stopped, import again to continue. `beefile --import-phone [MEGA_FOLDER]` does the same in a terminal.
+
+Good to know:
+
+- With **Optimize iPhone Storage** on (Settings, your name, iCloud, Photos), some originals are only in iCloud, and BeeFile cannot see them. Choose **Download and Keep Originals** first to import everything.
+- Photos in Recently Deleted are still on the phone and are imported too.
+- Videos are uploaded as they are, not encrypted like movies copied to MEGA by hand. With scrambled names on, names are scrambled as usual.
+
+This needs `gvfs-afc` and `usbmuxd`.
 
 ## AI agents (MCP)
 
@@ -150,9 +190,9 @@ To spare the MEGA account, uploads go one file at a time at most about three a s
 
 ## Preview
 
-The pane on the right shows the row under the cursor, so a click or a move with the keys previews it. Text files show with line numbers in the desktop's monospace font (the first 2,000 lines or 256 KB). Images show scaled to fit: PNG, JPEG, GIF, WebP, BMP, ICO, TIFF and SVG. A folder lists what is inside it. Other files show their type, size and date. The wheel scrolls the pane.
+The pane on the right shows the row under the cursor, so a click or a move with the keys previews it. Text files show with line numbers in the desktop's monospace font (the first 2,000 lines or 256 KB). Images show scaled to fit: PNG, JPEG, GIF, WebP, BMP, ICO, TIFF, SVG, and the HEIC photos of an iPhone (also AVIF). HEIC goes through `heif-convert` from the `libheif` package; the last 200 converted photos stay in `~/.cache/beefile/heic`. Enter opens a photo in the image viewer. A folder lists what is inside it. Other files show their type, size and date. The wheel scrolls the pane.
 
-`v` shows or hides the pane, and BeeFile remembers the choice in `~/.config/beefile/preview`. Drag the line between the panes to resize the sidebar or the preview; double-click a line to put its default width back. Widths are saved in `~/.config/beefile/layout`, and the file list always keeps at least 420 px. The pane steps aside when the window is too narrow to fit it beside the file list.
+`v` shows or hides the pane, and BeeFile remembers the choice in `~/.config/beefile/preview`. Drag the line between the panes to resize the sidebar or the preview; double-click a line to put its default width back. The Size and Modified columns resize the same way: drag the line before a column title (Name takes the rest), double-click it to reset. Widths are saved in `~/.config/beefile/layout`, and the file list always keeps at least 420 px. The pane steps aside when the window is too narrow to fit it beside the file list.
 
 ## Disk usage
 

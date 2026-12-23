@@ -7,11 +7,14 @@ mod names;
 mod media;
 mod fsops;
 mod model;
+mod tasks;
 mod openers;
+mod phone;
 mod player;
 mod playerview;
 mod preview;
 mod props;
+mod slideshow;
 mod theme;
 mod usage;
 mod vpn;
@@ -50,6 +53,13 @@ fn main() {
             }
             return;
         }
+        if arg == "--import-phone" {
+            if let Err(err) = phone::import_cli(args.next(), args.next()) {
+                eprintln!("beefile: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
         let (cwd, select) = fsops::launch_target(Some(PathBuf::from(arg)));
         run(cwd, select);
         return;
@@ -68,6 +78,8 @@ Usage:
   beefile [PATH]
   beefile --mcp                 MCP server on stdio, for AI agents
   beefile --run-plan PLAN_ID    run an MCP import plan here, with progress
+  beefile --import-phone [MEGA_FOLDER]
+                                upload the new photos of a connected iPhone
   beefile --help
 
 PATH is a directory, or a file (opens its folder and selects the file).

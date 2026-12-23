@@ -3,7 +3,8 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 use crate::model::is_hidden_name;
@@ -26,6 +27,8 @@ pub enum Preview {
         truncated: bool,
     },
     Image,
+    /// A HEIC photo, and the JPEG made of it for the pane.
+    Photo(PathBuf),
     /// A movie. The pane plays it with the player, see `playerview`.
     Video,
     Folder {
@@ -54,6 +57,12 @@ pub fn load(path: &Path, show_hidden: bool) -> Preview {
     if is_image(path) {
         return Preview::Image;
     }
+    if is_heif(path) {
+        return match heif_jpeg(path) {
+            Ok(jpeg) => Preview::Photo(jpeg),
+            Err(err) => Preview::Error(err),
+        };
+    }
     if crate::player::is_video(path) || crate::crypt::is_encrypted_movie(path) {
         return Preview::Video;
     }
@@ -72,6 +81,88 @@ pub fn is_image(path: &Path) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg"
     )
+}
+
+/// Photos GPUI cannot draw itself: an iPhone's HEIC, and AVIF.
+pub fn is_heif(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "heic" | "heif" | "hif" | "avif"))
+}
+
+/// JPEGs of HEIC photos kept, newest first.
+const HEIF_KEPT: usize = 200;
+
+/// The JPEG for a photo: its path, size and modified time name it, so a
+/// changed photo gets a new one.
+fn heif_cache(path: &Path) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    let meta = fs::metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let key = format!("{}|{}|{:?}", path.display(), meta.len(), meta.modified().ok());
+    let name: String = sha2::Sha256::digest(key.as_bytes())
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(crate::cloud::cache_dir().with_file_name("heic").join(format!("{name}.jpg")))
+}
+
+/// Its JPEG was made before: showing it costs nothing.
+pub fn heif_ready(path: &Path) -> bool {
+    heif_cache(path).is_ok_and(|jpeg| jpeg.is_file())
+}
+
+/// A JPEG of a HEIC photo, upright, made once by libheif's `heif-convert`
+/// (about 0.15 s for 12 megapixels). Blocking.
+pub fn heif_jpeg(path: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let jpeg = heif_cache(path)?;
+    if jpeg.is_file() {
+        return Ok(jpeg);
+    }
+    let dir = jpeg.parent().ok_or("no cache folder")?;
+    let failed = |err: std::io::Error| format!("{}: {err}", dir.display());
+    fs::create_dir_all(dir).map_err(failed)?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    // Its own folder: a file with several pictures gives out-1.jpg, out-2.jpg.
+    let work = dir.join(format!(".{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    fs::create_dir_all(&work).map_err(failed)?;
+    let result = (|| {
+        let out = Command::new("heif-convert")
+            .args(["--quiet", "-q", "88"])
+            .arg(path)
+            .arg(work.join("out.jpg"))
+            .output()
+            .map_err(|err| format!("HEIC photos need heif-convert (package libheif): {err}"))?;
+        let made = ["out.jpg", "out-1.jpg"].iter().map(|name| work.join(name)).find(|made| made.is_file());
+        match made.filter(|_| out.status.success()) {
+            Some(made) => fs::rename(made, &jpeg).map_err(failed),
+            None => {
+                let said = String::from_utf8_lossy(&out.stderr);
+                Err(format!("Cannot read this photo: {}", said.lines().next().unwrap_or("heif-convert failed")))
+            }
+        }
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result?;
+    prune(dir, HEIF_KEPT);
+    Ok(jpeg)
+}
+
+/// Keep the newest `keep` JPEGs in our cache folder.
+fn prune(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jpg"))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    files.sort_by(|a, b| b.cmp(a));
+    for (_, path) in files.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 fn text(path: &Path, len: u64) -> Preview {
@@ -210,6 +301,39 @@ mod tests {
             panic!("folder preview");
         };
         assert_eq!((hidden, files), (0, 4));
+    }
+
+    #[test]
+    fn heic_shows_as_a_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        // A real picture, made here: heif-enc comes with heif-convert.
+        let png = dir.path().join("a.png");
+        let heic = dir.path().join("a.HEIC");
+        image::RgbImage::from_pixel(64, 32, image::Rgb([200, 30, 30])).save(&png).unwrap();
+        let made = Command::new("heif-enc").arg(&png).arg("-o").arg(&heic).output();
+        if made.is_ok_and(|out| out.status.success()) {
+            let Preview::Photo(jpeg) = load(&heic, false) else {
+                panic!("photo preview");
+            };
+            assert!(heif_ready(&heic));
+            assert_eq!(image::image_dimensions(&jpeg).unwrap(), (64, 32));
+            fs::remove_file(jpeg).unwrap();
+        }
+        let bad = dir.path().join("bad.heic");
+        fs::write(&bad, b"not a photo").unwrap();
+        assert!(matches!(load(&bad, false), Preview::Error(_)));
+    }
+
+    #[test]
+    fn prune_keeps_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..4u64 {
+            let file = fs::File::create(dir.path().join(format!("{n}.jpg"))).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(n)).unwrap();
+        }
+        prune(dir.path(), 2);
+        let left: Vec<bool> = (0..4).map(|n| dir.path().join(format!("{n}.jpg")).exists()).collect();
+        assert_eq!(left, [false, false, true, true]);
     }
 
     #[test]
