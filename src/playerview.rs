@@ -180,7 +180,7 @@ impl PlayerView {
         let playing = self.state.loaded && !self.state.paused && !self.state.ended;
         if self.full && playing {
             if self.awake.is_none() {
-                self.awake = Awake::hold();
+                self.awake = Awake::hold("Playing a movie");
             }
         } else {
             self.awake = None;

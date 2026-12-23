@@ -61,6 +61,13 @@ impl Taken {
         Self::full(at.year(), at.month(), at.day(), at.hour(), at.minute(), at.second())
     }
 
+    /// In this computer's time zone.
+    pub fn from_unix_local(secs: i64) -> Option<Self> {
+        use chrono::{Datelike, Timelike};
+        let at = chrono::DateTime::from_timestamp(secs, 0)?.with_timezone(&chrono::Local);
+        Self::full(at.year(), at.month(), at.day(), at.hour(), at.minute(), at.second())
+    }
+
     /// 2018, 2018-04, 2018-04-12 or 2018-04-12T14:35:02.
     pub fn text(&self) -> String {
         let mut out = format!("{:04}", self.year);
@@ -241,6 +248,11 @@ fn exif_facts(path: &Path) -> (Option<Taken>, Option<String>, bool) {
 
 /// The creation time in a QuickTime or MP4 file's movie header (mvhd).
 fn video_taken(path: &Path) -> Option<Taken> {
+    Taken::from_unix(video_unix(path)?)
+}
+
+/// The same moment in Unix time. The header holds UTC.
+pub fn video_unix(path: &Path) -> Option<i64> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let moov = find_atom(&mut file, 0, len, b"moov")?;
@@ -255,10 +267,50 @@ fn video_taken(path: &Path) -> Option<Taken> {
     };
     // Seconds since 1904. Zero and other early values mean "not set".
     let unix = secs as i64 - 2_082_844_800;
-    if unix < 315_532_800 {
-        return None;
+    (unix >= 315_532_800).then_some(unix)
+}
+
+/// When an iPhone recorded a video, by the clock where it was recorded:
+/// `com.apple.quicktime.creationdate`, such as 2018-04-22T08:01:52+0100.
+pub fn apple_video_taken(path: &Path) -> Option<Taken> {
+    const KEY: &[u8] = b"com.apple.quicktime.creationdate";
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let moov = find_atom(&mut file, 0, len, b"moov")?;
+    let meta = find_atom(&mut file, moov.0, moov.1, b"meta")?;
+    // MP4 puts four bytes of version and flags first, QuickTime does not.
+    let (start, keys) = [meta.0, meta.0 + 4]
+        .into_iter()
+        .find_map(|start| Some((start, find_atom(&mut file, start, meta.1, b"keys")?)))?;
+    let table = read_range(&mut file, keys)?;
+    let mut at = 8;
+    let mut index = 0u32;
+    loop {
+        index += 1;
+        let size = u32::from_be_bytes(table.get(at..at + 4)?.try_into().ok()?) as usize;
+        if size < 8 {
+            return None;
+        }
+        if table.get(at + 8..at + size)? == KEY {
+            break;
+        }
+        at += size;
     }
-    Taken::from_unix(unix)
+    let list = find_atom(&mut file, start, meta.1, b"ilst")?;
+    let item = find_atom(&mut file, list.0, list.1, &index.to_be_bytes())?;
+    let data = find_atom(&mut file, item.0, item.1, b"data")?;
+    let value = read_range(&mut file, data)?;
+    let text = std::str::from_utf8(value.get(8..)?).ok()?;
+    Taken::parse(text.get(..19)?)
+}
+
+/// A small atom's body.
+fn read_range(file: &mut File, (from, to): (u64, u64)) -> Option<Vec<u8>> {
+    let len = to.checked_sub(from).filter(|len| *len <= 1 << 20)?;
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut out = vec![0u8; len as usize];
+    file.read_exact(&mut out).ok()?;
+    Some(out)
 }
 
 /// The body (start, end) of the first atom of `kind` between `from` and `to`.
@@ -311,7 +363,7 @@ pub fn media_kind(path: &Path) -> MediaKind {
     }
 }
 
-fn extension(path: &Path) -> String {
+pub fn extension(path: &Path) -> String {
     path.extension()
         .map(|ext| ext.to_string_lossy().to_lowercase())
         .unwrap_or_default()
@@ -368,6 +420,17 @@ pub fn scan(root: &Path, id: String, cancel: &AtomicBool, counter: &Counter) -> 
         }
     }
     paths.sort();
+    scan_files(root, paths, id, cancel, counter)
+}
+
+/// The same for files already listed.
+pub fn scan_files(
+    root: &Path,
+    paths: Vec<PathBuf>,
+    id: String,
+    cancel: &AtomicBool,
+    counter: &Counter,
+) -> Result<Scan, String> {
     counter.total.store(paths.len() as u64, Ordering::Relaxed);
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
@@ -853,16 +916,32 @@ fn one_line(text: &str) -> String {
 // ---------------------------------------------------------------------------
 // Previews
 
-/// A JPEG at most `max` pixels on its longest side, for an agent to look at.
-pub fn preview_jpeg(path: &Path, max: u32) -> Result<Vec<u8>, String> {
+/// A photo, upright, at most `max` pixels on its longest side.
+pub fn picture(path: &Path, max: u32) -> Result<image::DynamicImage, String> {
+    let converted;
+    let path = if crate::preview::is_heif(path) {
+        converted = crate::preview::heif_jpeg(path)?;
+        converted.as_path()
+    } else {
+        path
+    };
     let image = image::ImageReader::open(path)
         .map_err(|err| format!("{}: {err}", path.display()))?
         .with_guessed_format()
         .map_err(|err| err.to_string())?
         .decode()
         .map_err(|err| format!("Cannot read {} as an image: {err}", path.display()))?;
-    let image = apply_orientation(image, path);
-    let small = image.thumbnail(max, max).to_rgb8();
+    let image = if image.width().max(image.height()) > max {
+        image.thumbnail(max, max)
+    } else {
+        image
+    };
+    Ok(apply_orientation(image, path))
+}
+
+/// A JPEG at most `max` pixels on its longest side, for an agent to look at.
+pub fn preview_jpeg(path: &Path, max: u32) -> Result<Vec<u8>, String> {
+    let small = picture(path, max)?.to_rgb8();
     let mut out = std::io::Cursor::new(Vec::new());
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
         .encode_image(&small)

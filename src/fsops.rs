@@ -417,13 +417,62 @@ fn copy_rec(src: &Path, dest: &Path) -> Result<(), String> {
     copy_file(src, dest, &meta)
 }
 
+/// Where a file is written until it is whole: `name.beefile-part` beside
+/// it. If BeeFile is closed, crashes or loses power mid-way, what is left
+/// carries this name, never the real one, so a half file never looks whole.
+pub fn part_path(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    dest.with_file_name(format!("{name}{PART_SUFFIX}"))
+}
+
+pub const PART_SUFFIX: &str = ".beefile-part";
+
+/// A fresh part file for `dest`. A part left by an earlier run is ours and
+/// replaced; a file already at `dest` is not.
+pub fn create_part(dest: &Path) -> Result<(PathBuf, File), String> {
+    if exists(dest) {
+        return Err(format!("{} already exists", dest.display()));
+    }
+    let part = part_path(dest);
+    let _ = fs::remove_file(&part);
+    let file = File::create_new(&part).map_err(|err| io_msg("Writing", &part, err))?;
+    Ok((part, file))
+}
+
+/// Give a whole part file its real name, without replacing a file that
+/// appeared there meanwhile: a hard link fails if the name is taken. Drives
+/// without hard links (FAT, exFAT) get a checked rename instead.
+pub fn finish_part(part: &Path, dest: &Path) -> Result<(), String> {
+    match fs::hard_link(part, dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(part);
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(part);
+            Err(format!("{} already exists", dest.display()))
+        }
+        Err(_) => {
+            if exists(dest) {
+                let _ = fs::remove_file(part);
+                return Err(format!("{} already exists", dest.display()));
+            }
+            fs::rename(part, dest).map_err(|err| io_msg("Writing", dest, err))
+        }
+    }
+}
+
 /// Copy one file in chunks, so Esc stops a large file part way. `io::copy`
-/// between files still uses `copy_file_range` on Linux.
+/// between files still uses `copy_file_range` on Linux. The bytes go to a
+/// part file first (`part_path`), renamed once whole and on disk.
 fn copy_file(src: &Path, dest: &Path, meta: &fs::Metadata) -> Result<(), String> {
     use std::io::Read;
     const CHUNK: u64 = 8 << 20;
     let input = File::open(src).map_err(|err| io_msg("Copying", src, err))?;
-    let mut output = File::create_new(dest).map_err(|err| io_msg("Copying", dest, err))?;
+    let (part, mut output) = create_part(dest)?;
     let result = (|| {
         loop {
             check_cancel()?;
@@ -435,13 +484,16 @@ fn copy_file(src: &Path, dest: &Path, meta: &fs::Metadata) -> Result<(), String>
         }
         output
             .set_permissions(meta.permissions())
-            .map_err(|err| io_msg("Copying", dest, err))
+            .map_err(|err| io_msg("Copying", dest, err))?;
+        output.sync_all().map_err(|err| io_msg("Copying", dest, err))
     })();
+    drop(output);
     if result.is_err() {
         // A file cut short is worse than none.
-        let _ = fs::remove_file(dest);
+        let _ = fs::remove_file(&part);
+        return result;
     }
-    result
+    finish_part(&part, dest)
 }
 
 /// Move `path` into the FreeDesktop trash. Same-filesystem files use
@@ -896,7 +948,44 @@ fn is_inside(parent: &Path, child: &Path) -> bool {
 }
 
 fn io_msg(action: &str, path: &Path, err: io::Error) -> String {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return denied_msg(action, path);
+    }
     format!("{action} {}: {err}", path.display())
+}
+
+/// Permission denied, with the reason first: the status bar cuts long
+/// messages, and a long path would hide it. Removing or renaming an item
+/// needs write access to its folder, so that folder's owner is named.
+fn denied_msg(action: &str, path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let action = action.to_lowercase();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return format!("Permission denied: {action} {name}");
+    };
+    match fs::metadata(folder) {
+        // SAFETY: getuid has no preconditions.
+        Ok(meta) if meta.uid() != unsafe { libc::getuid() } => format!(
+            "Permission denied: {action} {name}. Its folder {} belongs to {}, not you",
+            folder.display(),
+            user_name(meta.uid()).unwrap_or_else(|| format!("user id {}", meta.uid()))
+        ),
+        _ => format!("Permission denied: {action} {name} in {}", folder.display()),
+    }
+}
+
+/// The login name of `uid`, from /etc/passwd.
+fn user_name(uid: u32) -> Option<String> {
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        (fields.nth(1)?.parse::<u32>().ok()? == uid).then(|| name.to_string())
+    })
 }
 
 #[cfg(test)]
@@ -907,6 +996,32 @@ mod tests {
 
     fn scratch() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn copies_through_a_part_file() {
+        let dir = scratch();
+        let src = dir.path().join("movie.mkv");
+        let dest = dir.path().join("copy.mkv");
+        fs::write(&src, b"frames").unwrap();
+        // A part left by a run that was cut off is replaced.
+        fs::write(part_path(&dest), b"half").unwrap();
+        copy_path(&src, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"frames");
+        assert!(!part_path(&dest).exists());
+        assert_eq!(part_path(&dest).file_name().unwrap(), "copy.mkv.beefile-part");
+    }
+
+    #[test]
+    fn finish_part_never_replaces() {
+        let dir = scratch();
+        let dest = dir.path().join("a.txt");
+        let (part, _file) = create_part(&dest).unwrap();
+        fs::write(&dest, b"appeared meanwhile").unwrap();
+        assert!(finish_part(&part, &dest).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"appeared meanwhile");
+        assert!(!part.exists());
+        assert!(create_part(&dest).is_err(), "a taken name is refused up front");
     }
 
     #[test]

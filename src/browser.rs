@@ -22,10 +22,13 @@ use crate::model::{self, Kind, Listing, SortKey};
 use crate::names;
 use crate::vpn;
 use crate::openers;
+use crate::phone::{self, Phone};
 use crate::player::{self, ByteSource, Media, SourceFactory};
 use crate::playerview::{PlayerEvent, PlayerView};
 use crate::preview::{self, Preview};
 use crate::props;
+use crate::slideshow::{self, Slideshow, SlideshowEvent};
+use crate::tasks::{self, Task};
 use crate::theme::{self, Palette};
 use crate::usage::{self, Measure};
 
@@ -76,6 +79,9 @@ actions!(
         ToggleUsage,
         TogglePreview,
         PlayInPane,
+        ToggleTasks,
+        ImportPhone,
+        StartSlideshow,
     ]
 );
 
@@ -113,6 +119,7 @@ const HELP: &[(&str, &str)] = &[
     ("Right-click a file", "BeeNote for text, or link an app"),
     ("i  Alt-Enter", "Properties"),
     ("v", "Show or hide the preview pane"),
+    ("Shift-V", "Slideshow of the photos here, or of the marked ones"),
     ("Y  Ctrl-C", "Copy path"),
     ("d  Delete", "Move to trash"),
     ("Shift-D  Shift-Delete", "Delete permanently"),
@@ -125,6 +132,8 @@ const HELP: &[(&str, &str)] = &[
     ("s    S", "Cycle sort / reverse"),
     ("u", "Disk usage: folder sizes, red is largest"),
     ("t", "Cycle color theme"),
+    ("Shift-T", "Tasks: what runs in the background, stop it"),
+    ("Shift-I", "iPhone on USB: import its new photos to MEGA"),
     ("Ctrl-R  F5", "Refresh"),
     ("?", "Help"),
     ("Esc", "Cancel, stop a copy, then clear filter"),
@@ -163,6 +172,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("s", CycleSort, Some("BeeFile")),
         KeyBinding::new("shift-s", ToggleSortDir, Some("BeeFile")),
         KeyBinding::new("t", CycleTheme, Some("BeeFile")),
+        KeyBinding::new("shift-t", ToggleTasks, Some("BeeFile")),
+        KeyBinding::new("shift-v", StartSlideshow, Some("BeeFile")),
+        KeyBinding::new("shift-i", ImportPhone, Some("BeeFile")),
         KeyBinding::new("u", ToggleUsage, Some("BeeFile")),
         KeyBinding::new("v", TogglePreview, Some("BeeFile")),
         KeyBinding::new("ctrl-r", Refresh, Some("BeeFile")),
@@ -239,6 +251,11 @@ enum PromptKind {
     /// scrambling on (`turn_on`) and scramble `paths`.
     NamesPassword { paths: Vec<PathBuf>, turn_on: bool },
     NamesRepeat { paths: Vec<PathBuf>, turn_on: bool, password: String },
+    /// The MEGA folder for the new photos of an iPhone.
+    PhoneImport { phone: Phone, found: phone::Check },
+    /// Closing while a file operation runs: stop it and quit? `what` is
+    /// the task; `can_stop`: it stops now, else quitting waits for its end.
+    Quit { what: String, can_stop: bool },
 }
 
 /// A copy or move waiting for the encryption question.
@@ -260,6 +277,7 @@ impl PromptKind {
                 | Self::Delete { .. }
                 | Self::EncryptAsk { .. }
                 | Self::EncryptRemember { .. }
+                | Self::Quit { .. }
         )
     }
 
@@ -282,6 +300,8 @@ impl PromptKind {
             Self::EncryptRepeat { .. } => "Repeat password",
             Self::NamesPassword { .. } => "Name password",
             Self::NamesRepeat { .. } => "Repeat password",
+            Self::PhoneImport { .. } => "Import to",
+            Self::Quit { .. } => "Quit",
         }
     }
 }
@@ -431,9 +451,23 @@ pub struct Browser {
     clipboard: Option<Clip>,
     prompt: Option<PromptState>,
     help: bool,
+    /// The Tasks page, in place of the list like help. Shares `help_scroll`.
+    tasks_on: bool,
+    /// The task of the running `spawn_work`.
+    busy_task: Option<Arc<Task>>,
+    /// The folder sizing of the current folder, and the flag it stops with.
+    usage_task: Option<(Arc<Task>, Arc<AtomicBool>)>,
+    /// Jobs of other BeeFile processes (the MCP server), read every second.
+    remote_tasks: Vec<tasks::Remote>,
+    /// iPhones and iPads on USB, looked for every second.
+    phones: Vec<Phone>,
+    /// A phone is being opened or read: do not start that twice.
+    phone_busy: bool,
     error: Option<String>,
     note: Option<String>,
     busy: bool,
+    /// Quit was confirmed: the window closes once the work has stopped.
+    quitting: bool,
     /// The running work is a copy, move or transfer that Esc can stop.
     can_cancel: bool,
     /// Local work that reports progress (encryption), for the status bar.
@@ -476,6 +510,11 @@ pub struct Browser {
     preview_w: Option<Pixels>,
     layout_file: PathBuf,
     divider_drag: Option<Divider>,
+    /// Where a column drag started: mouse x and the column's width then.
+    column_drag_from: (Pixels, Pixels),
+    /// Widths of the Size and Modified columns, saved in `layout_file`.
+    size_col_w: Pixels,
+    modified_col_w: Pixels,
     /// MEGA cloud storage. Its folders are `mega:` paths.
     mega: Arc<Mega>,
     /// New names on MEGA are scrambled (names.rs).
@@ -494,6 +533,10 @@ pub struct Browser {
     /// The movie player. While it is open it fills the window.
     player: Option<Entity<PlayerView>>,
     player_events: Option<gpui::Subscription>,
+    /// The slideshow. While it is open it fills the window.
+    slideshow: Option<(Entity<Slideshow>, gpui::Subscription)>,
+    /// Closed, to free at the next render.
+    retired_slideshow: Option<Entity<Slideshow>>,
     /// The movie in the preview pane, and the row it belongs to.
     pane_player: Option<(PathBuf, Entity<PlayerView>)>,
     /// Players to stop at the next render, which has the window they need.
@@ -519,7 +562,16 @@ pub struct Browser {
 enum Divider {
     Sidebar,
     Preview,
+    /// The edges between the list's column titles: each widens the column
+    /// to its right. Name takes what is left.
+    SizeColumn,
+    ModifiedColumn,
 }
+
+const SIZE_COL_W: f32 = 84.0;
+const MODIFIED_COL_W: f32 = 148.0;
+const COL_MIN: f32 = 44.0;
+const COL_MAX: f32 = 420.0;
 
 const SIDEBAR_W: f32 = 196.0;
 const SIDEBAR_MIN: f32 = 120.0;
@@ -589,9 +641,16 @@ impl Browser {
             clipboard: None,
             prompt: None,
             help: false,
+            tasks_on: false,
+            busy_task: None,
+            usage_task: None,
+            remote_tasks: Vec::new(),
+            phones: phone::connected(),
+            phone_busy: false,
             error: None,
             note: None,
             busy: false,
+            quitting: false,
             can_cancel: false,
             work_progress: None,
             saved_password: None,
@@ -619,6 +678,9 @@ impl Browser {
             preview_w: None,
             layout_file: fsops::config_dir().join("layout"),
             divider_drag: None,
+            column_drag_from: (px(0.), px(0.)),
+            size_col_w: px(SIZE_COL_W),
+            modified_col_w: px(MODIFIED_COL_W),
             mega: Arc::new(mega),
             scramble_names: names::scramble_on(),
             mega_vpn: vpn::enabled(),
@@ -628,6 +690,8 @@ impl Browser {
             mega_goto: None,
             player: None,
             player_events: None,
+            slideshow: None,
+            retired_slideshow: None,
             pane_player: None,
             retired_players: Vec::new(),
             focus_player: false,
@@ -650,9 +714,18 @@ impl Browser {
         this.openers = openers::read_openers(&this.openers_file);
         this.spawn_poll(rx, cx);
         this.spawn_theme_poll(theme_rx, cx);
+        this.spawn_tasks_poll(cx);
         this.arm_watcher();
         this.arm_theme_watcher();
         this.set_title(window);
+        // The window's close button, or the compositor's close key, asks
+        // first while a copy or transfer runs: closing would cut it off.
+        let browser = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            browser
+                .update(cx, |this, cx| this.may_close(window, cx))
+                .unwrap_or(true)
+        });
         this.reload(cx, false);
         this
     }
@@ -690,6 +763,196 @@ impl Browser {
             }
         })
         .detach();
+    }
+
+    /// Every second: read the MCP server's jobs, look for a phone on USB and
+    /// keep the folder sizing task current. Redraws when the Tasks page is open or the count changed.
+    fn spawn_tasks_poll(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let (remote, phones) = cx
+                .background_executor()
+                .spawn(async { (tasks::read_remote(), phone::connected()) })
+                .await;
+            let alive = this.update(cx, |this, cx| {
+                let before = this.running_tasks();
+                let changed = remote != this.remote_tasks || phones != this.phones;
+                if let Some(new) = phones.iter().find(|phone| !this.phones.contains(phone)) {
+                    this.note = Some(format!("{} connected. Shift-I imports its new photos to MEGA", new.name));
+                }
+                this.phones = phones;
+                this.remote_tasks = remote;
+                this.sync_usage_task();
+                if this.tasks_on || changed || before != this.running_tasks() {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Open the phone's photos as a folder.
+    fn open_phone(&mut self, phone: Phone, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_phone(phone, "Opening", phone::mount, window, cx, |this, _, root, window, cx| {
+            this.note = None;
+            this.navigate(root.join("DCIM"), true, None, window, cx);
+        });
+    }
+
+    /// Count the new photos, then ask where on MEGA they go.
+    fn import_phone(&mut self, _: &ImportPhone, window: &mut Window, cx: &mut Context<Self>) {
+        if self.typing() {
+            return;
+        }
+        match self.phones.first().cloned() {
+            Some(phone) => self.import_from(phone, window, cx),
+            None => {
+                self.note = None;
+                self.error = Some("No iPhone on USB. Plug it in and unlock it.".into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn phone_importing(&self) -> bool {
+        self.remote_tasks.iter().any(|job| job.id == phone::JOB && job.is_running())
+    }
+
+    fn import_from(&mut self, phone: Phone, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phone_importing() {
+            self.open_tasks(true, cx);
+            return;
+        }
+        // The import uses the saved MEGA session: log in here first.
+        if self.mega.status() == (cloud::Status::Off { saved: false }) {
+            self.mega_ready(&cloud::root(), cx);
+            return;
+        }
+        self.with_phone(phone, "Looking for new photos on", phone::check, window, cx, |this, phone, found, window, cx| {
+            if found.new == 0 {
+                this.note = Some(format!("Nothing new: all {} photos and videos were imported before", found.total));
+                return;
+            }
+            // Something else is being typed by now: leave that alone.
+            if this.prompt.is_some() || this.properties.is_some() || this.player.is_some() {
+                this.note = Some(format!("{} new photos and videos. Shift-I imports them", found.new));
+                return;
+            }
+            this.note = None;
+            let dest = phone::destination();
+            let cursor = dest.len();
+            this.open_prompt(PromptKind::PhoneImport { phone, found }, dest, cursor, window, cx);
+        });
+    }
+
+    /// Read the phone in the background, then go on in the window.
+    fn with_phone<T: Send + 'static>(
+        &mut self,
+        phone: Phone,
+        doing: &str,
+        read: fn(&Phone) -> Result<T, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Phone, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.phone_busy {
+            return;
+        }
+        self.phone_busy = true;
+        self.error = None;
+        self.note = Some(format!("{doing} the {}…  Unlock it, and tap Trust if it asks", phone.name));
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let asked = phone.clone();
+            let result = cx.background_executor().spawn(async move { read(&asked) }).await;
+            this.update_in(cx, |this, window, cx| {
+                this.phone_busy = false;
+                match result {
+                    Ok(value) => then(this, phone, value, window, cx),
+                    Err(err) => {
+                        this.note = None;
+                        this.error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The import runs in its own process and shows on the Tasks page.
+    fn start_phone_import(&mut self, phone: Phone, dest: PathBuf, cx: &mut Context<Self>) {
+        self.open_tasks(true, cx);
+        self.error = None;
+        self.note = Some("Importing. This goes on when you close BeeFile; keep the phone connected".into());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { phone::import_apart(&phone, &dest) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(message) => {
+                        this.note = Some(message);
+                        this.error = None;
+                    }
+                    Err(err) => {
+                        this.note = None;
+                        this.error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Tasks running now, here and in other BeeFile processes.
+    fn running_tasks(&self) -> usize {
+        tasks::running_count() + self.remote_tasks.iter().filter(|job| job.is_running()).count()
+    }
+
+    /// One task for the folders being measured. It ends when they are all
+    /// measured, when the scans are stopped, or when asked to stop.
+    fn sync_usage_task(&mut self) {
+        if let Some((task, flag)) = &self.usage_task {
+            if task.is_stopping() && Arc::ptr_eq(flag, &self.usage_cancel) {
+                self.stop_usage_scans();
+            }
+        }
+        if let Some((task, flag)) = &self.usage_task {
+            let current = Arc::ptr_eq(flag, &self.usage_cancel);
+            if !current || self.usage_pending.is_empty() {
+                task.finish(if task.is_stopping() {
+                    tasks::End::Cancelled
+                } else if current {
+                    tasks::End::Done("All folders measured".into())
+                } else {
+                    tasks::End::Cancelled
+                });
+                self.usage_task = None;
+            }
+        }
+        if self.usage_pending.is_empty() {
+            return;
+        }
+        let task = match &self.usage_task {
+            Some((task, _)) => Arc::clone(task),
+            None => {
+                let shown = format::display_path(&self.cwd, &self.home);
+                let task = tasks::start(format!("Measuring folder sizes in {shown}"));
+                task.set_stop(Some(tasks::Stop::Flag(Arc::clone(&self.usage_cancel))));
+                self.usage_task = Some((Arc::clone(&task), Arc::clone(&self.usage_cancel)));
+                task
+            }
+        };
+        let left = self.usage_pending.len();
+        task.set_detail(format!("{left} {} left", if left == 1 { "folder" } else { "folders" }));
     }
 
     fn arm_watcher(&mut self) {
@@ -925,6 +1188,7 @@ impl Browser {
         self.pending_select = select;
         self.prompt = None;
         self.help = false;
+        self.tasks_on = false;
         self.menu = None;
         self.error = None;
         self.focus.focus(window);
@@ -1092,25 +1356,45 @@ impl Browser {
     where
         F: FnOnce() -> Result<String, String> + Send + 'static,
     {
+        self.start_work(cx, label, false, clear_cut, work);
+    }
+
+    /// The one copy, move, transfer or other file operation at a time.
+    /// `cancellable`: Esc, or Stop on the Tasks page, stops it.
+    fn start_work<F>(&mut self, cx: &mut Context<Self>, label: &str, cancellable: bool, clear_cut: bool, work: F)
+    where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
         if self.busy {
-            self.error = Some("Busy".into());
+            self.error = Some(match self.busy_task.as_ref() {
+                Some(task) => format!("Busy: {}  (Shift-T shows tasks)", task.title),
+                None => "Busy".into(),
+            });
             cx.notify();
             return;
         }
         fsops::reset_cancel();
         self.busy = true;
-        self.can_cancel = false;
-        self.note = Some(label.into());
+        self.can_cancel = cancellable;
+        self.note = Some(if cancellable { format!("{label}   esc cancels") } else { label.into() });
         self.error = None;
+        let task = tasks::start(label.trim_end_matches('…'));
+        task.follow_transfer();
+        if cancellable {
+            task.set_stop(Some(tasks::Stop::Global));
+        }
+        self.busy_task = Some(Arc::clone(&task));
         cx.notify();
         self.watch_progress(cx);
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let result = executor.spawn(async move { work() }).await;
+            task.finish_with(&result);
             this.update(cx, |this, cx| {
                 this.busy = false;
                 this.can_cancel = false;
                 this.work_progress = None;
+                this.busy_task = None;
                 fsops::reset_cancel();
                 match result {
                     Err(err) if err == fsops::CANCELLED => {
@@ -1164,12 +1448,7 @@ impl Browser {
     where
         F: FnOnce() -> Result<String, String> + Send + 'static,
     {
-        if self.busy {
-            self.spawn_work(cx, label, clear_cut, work);
-            return;
-        }
-        self.spawn_work(cx, &format!("{label}   esc cancels"), clear_cut, work);
-        self.can_cancel = true;
+        self.start_work(cx, label, true, clear_cut, work);
     }
 
     fn confirm_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1177,6 +1456,24 @@ impl Browser {
             return;
         };
         match prompt.kind {
+            PromptKind::PhoneImport { phone, .. } => match phone::parse_dest(&prompt.text) {
+                Ok(dest) => {
+                    self.close_prompt(false, window);
+                    self.start_phone_import(phone, dest, cx);
+                }
+                Err(err) => {
+                    self.error = Some(err);
+                    cx.notify();
+                }
+            },
+            PromptKind::Quit { .. } => {
+                self.close_prompt(false, window);
+                if self.busy {
+                    self.quit_after_work(window, cx);
+                } else {
+                    self.quit_now(window, cx);
+                }
+            }
             PromptKind::MegaEmail => {
                 let email = prompt.text.trim().to_string();
                 self.close_prompt(false, window);
@@ -1612,6 +1909,60 @@ impl Browser {
     }
 
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.may_close(window, cx) {
+            self.quit_now(window, cx);
+        }
+    }
+
+    /// True when nothing would be cut off by closing. Otherwise asks whether
+    /// to stop the running work and quit, and answers false.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.busy {
+            return true;
+        }
+        if !self.quitting {
+            let what = self
+                .busy_task
+                .as_ref()
+                .map(|task| task.title.clone())
+                .unwrap_or_else(|| "A file operation".into());
+            let can_stop = self.can_cancel;
+            self.open_prompt(PromptKind::Quit { what, can_stop }, String::new(), 0, window, cx);
+        }
+        false
+    }
+
+    /// Quit was confirmed: stop what can be stopped, wait for the file
+    /// operation to end (it cleans up its part file), then quit. Work that
+    /// cannot be stopped, such as a delete, gets a minute to finish.
+    fn quit_after_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quitting = true;
+        for task in tasks::list() {
+            if task.can_stop() {
+                task.stop();
+            }
+        }
+        self.can_cancel = false;
+        self.note = Some("Stopping the running work, then closing…".into());
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = Instant::now();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                let done = this
+                    .update(cx, |this, _| !this.busy || started.elapsed() > Duration::from_secs(60))
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+            this.update_in(cx, |this, window, cx| this.quit_now(window, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn quit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Stop the players first, so a movie's place is saved.
         let players: Vec<Entity<PlayerView>> = self
             .player
@@ -1621,6 +1972,9 @@ impl Browser {
             .chain(std::mem::take(&mut self.retired_players))
             .collect();
         for view in players {
+            view.update(cx, |view, _| view.release(window));
+        }
+        if let Some((view, _)) = self.slideshow.take() {
             view.update(cx, |view, _| view.release(window));
         }
         player::wait_closed(Duration::from_secs(2));
@@ -1681,7 +2035,7 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if self.help {
+        if self.help || self.tasks_on {
             self.scroll_help(px(ROW_H), cx);
             return;
         }
@@ -1693,7 +2047,7 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if self.help {
+        if self.help || self.tasks_on {
             self.scroll_help(px(-ROW_H), cx);
             return;
         }
@@ -1705,7 +2059,7 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if self.help {
+        if self.help || self.tasks_on {
             self.scroll_help(px(-1e6), cx);
             return;
         }
@@ -1717,7 +2071,7 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if self.help {
+        if self.help || self.tasks_on {
             self.scroll_help(px(1e6), cx);
             return;
         }
@@ -1729,7 +2083,7 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if self.help {
+        if self.help || self.tasks_on {
             self.scroll_help(px(ROW_H * 10.), cx);
             return;
         }
@@ -1741,7 +2095,7 @@ impl Browser {
         if self.typing() {
             return;
         }
-        if self.help {
+        if self.help || self.tasks_on {
             self.scroll_help(px(-ROW_H * 10.), cx);
             return;
         }
@@ -2265,7 +2619,24 @@ impl Browser {
         }
         self.menu = None;
         self.help = !self.help;
+        self.tasks_on = false;
         self.help_scroll.set_offset(Point::default());
+        cx.notify();
+    }
+
+    fn toggle_tasks(&mut self, _: &ToggleTasks, _: &mut Window, cx: &mut Context<Self>) {
+        if self.typing() {
+            return;
+        }
+        self.open_tasks(!self.tasks_on, cx);
+    }
+
+    fn open_tasks(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.tasks_on = open;
+        self.help = false;
+        self.help_scroll.set_offset(Point::default());
+        self.sync_usage_task();
         cx.notify();
     }
 
@@ -2343,6 +2714,11 @@ impl Browser {
             cx.notify();
             return;
         }
+        if self.tasks_on {
+            self.tasks_on = false;
+            cx.notify();
+            return;
+        }
         if self.busy && self.can_cancel {
             fsops::request_cancel();
             self.can_cancel = false;
@@ -2406,7 +2782,7 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.prompt.is_some() || self.help || self.properties.is_some() {
+        if self.prompt.is_some() || self.help || self.tasks_on || self.properties.is_some() {
             return;
         }
         if cloud::is_remote(&path) {
@@ -2639,6 +3015,24 @@ impl Browser {
         }
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
+            if preview::is_heif(&path) {
+                // Converting takes a moment: only for the photo the cursor
+                // rests on, not every photo it passes.
+                let photo = path.clone();
+                if !executor.spawn(async move { preview::heif_ready(&photo) }).await {
+                    executor.timer(Duration::from_millis(120)).await;
+                }
+                let current = this
+                    .update(cx, |this, _| {
+                        this.preview
+                            .as_ref()
+                            .is_some_and(|state| state.path == path && state.modified == modified)
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+            }
             let target = path.clone();
             let data = executor
                 .spawn(async move { preview::load(&target, show_hidden) })
@@ -3083,12 +3477,15 @@ impl Browser {
         self.error = None;
         cx.notify();
         self.watch_progress(cx);
+        let task = tasks::start(format!("Downloading {name} to open it"));
+        task.follow_transfer();
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let target = local.clone();
             let result = executor
                 .spawn(async move { mega.download_file(&path, &target) })
                 .await;
+            task.finish_with(&result.clone().map(|()| "Downloaded".to_string()));
             this.update(cx, |this, cx| match result {
                 Ok(()) => {
                     this.note = None;
@@ -3120,12 +3517,17 @@ impl Browser {
         self.menu = None;
         cx.notify();
         let mega = Arc::clone(&self.mega);
+        let task = tasks::start(format!("Opening {name} from MEGA"));
         cx.spawn(async move |this, cx| {
             let target = path.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move { mega.open_stream(&target) })
                 .await;
+            task.finish(match &result {
+                Ok(_) => tasks::End::Done("Playing".into()),
+                Err(err) => tasks::End::Failed(err.clone()),
+            });
             this.update(cx, |this, cx| {
                 this.stream_opening = false;
                 this.note = None;
@@ -3164,6 +3566,7 @@ impl Browser {
         self.error = None;
         self.menu = None;
         cx.notify();
+        let task = tasks::start(format!("Opening encrypted {name}"));
         let kept = self
             .play_base
             .as_ref()
@@ -3185,6 +3588,10 @@ impl Browser {
                     Ok::<_, String>((base, first))
                 })
                 .await;
+            task.finish(match &result {
+                Ok((_, Ok(_))) => tasks::End::Done("Playing".into()),
+                Ok((_, Err(err))) | Err(err) => tasks::End::Failed(err.clone()),
+            });
             this.update(cx, |this, cx| {
                 this.stream_opening = false;
                 this.note = None;
@@ -3271,6 +3678,53 @@ impl Browser {
     }
 
     /// Shift-P: play or pause the movie in the preview pane.
+    /// Photos listed here, in the order of the list and through its filter;
+    /// only the marked ones when several are marked.
+    fn slides(&self) -> Vec<PathBuf> {
+        let all: Vec<PathBuf> = (0..self.listing.len())
+            .filter_map(|ix| self.listing.info(ix))
+            .filter(|info| info.kind != Kind::Dir && slideshow::is_photo(info.path))
+            .map(|info| info.path.to_path_buf())
+            .collect();
+        let marked: Vec<PathBuf> = all.iter().filter(|path| self.marks.contains(*path)).cloned().collect();
+        if marked.len() > 1 { marked } else { all }
+    }
+
+    fn start_slideshow(&mut self, _: &StartSlideshow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.typing() || self.properties.is_some() || self.player.is_some() || self.slideshow.is_some() {
+            return;
+        }
+        let photos = self.slides();
+        if photos.is_empty() {
+            self.note = Some("No photos in this folder for a slideshow".into());
+            cx.notify();
+            return;
+        }
+        let start = self.listing.cursor_info().map(|info| info.path.to_path_buf());
+        let (mega, palette) = (Arc::clone(&self.mega), self.palette);
+        let view = cx.new(|cx| Slideshow::new(photos, start.as_deref(), mega, palette, window, cx));
+        let events = cx.subscribe(&view, |this, _, event: &SlideshowEvent, cx| {
+            let SlideshowEvent::Close(last) = event;
+            this.retired_slideshow = this.slideshow.take().map(|(view, _)| view);
+            this.focus_list = true;
+            // The cursor goes to the photo last shown.
+            let row = last
+                .as_ref()
+                .and_then(|last| (0..this.listing.len()).find(|ix| this.listing.row_path(*ix) == Some(last)));
+            if let Some(ix) = row {
+                this.listing.move_to(ix);
+                this.follow_cursor();
+            }
+            cx.notify();
+        });
+        view.read(cx).focus_handle().focus(window);
+        self.slideshow = Some((view, events));
+        self.menu = None;
+        self.help = false;
+        self.tasks_on = false;
+        cx.notify();
+    }
+
     fn play_in_pane(&mut self, _: &PlayInPane, _: &mut Window, cx: &mut Context<Self>) {
         if self.typing() {
             return;
@@ -3760,12 +4214,15 @@ impl Browser {
         let Some(dir) = walk else {
             return;
         };
+        let shown = format::display_path(&dir, &self.home);
+        let task = tasks::start(format!("Measuring {shown} for Properties"));
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let target = dir.clone();
             let usage = executor
                 .spawn(async move { props::folder_usage(&target) })
                 .await;
+            task.finish(tasks::End::Done("Measured".into()));
             this.update(cx, |this, cx| {
                 // The dialog may have closed, or moved on to another path.
                 if let Some(dialog) = this.properties.as_mut() {
@@ -3847,6 +4304,7 @@ impl Browser {
         self.swap_tab(ix);
         self.menu = None;
         self.help = false;
+        self.tasks_on = false;
         self.error = None;
         self.last_click = None;
         self.focus.focus(window);
@@ -3977,11 +4435,14 @@ impl Render for Browser {
             .preview_w
             .unwrap_or_else(|| (beside * 0.42).clamp(px(300.), px(720.)))
             .min(beside - px(LIST_MIN));
-        let show_preview = self.preview_on && !self.help && pane_w >= px(PREVIEW_MIN);
+        let show_preview = self.preview_on && !self.help && !self.tasks_on && pane_w >= px(PREVIEW_MIN);
         if show_preview {
             self.sync_preview(cx);
         }
-        self.sync_pane_player(show_preview && self.player.is_none(), cx);
+        self.sync_pane_player(show_preview && self.player.is_none() && self.slideshow.is_none(), cx);
+        if let Some(view) = self.retired_slideshow.take() {
+            view.update(cx, |view, _| view.release(window));
+        }
         for view in std::mem::take(&mut self.retired_players) {
             view.update(cx, |view, _| view.release(window));
         }
@@ -3990,6 +4451,9 @@ impl Render for Browser {
         }
         let palette = self.palette;
         for view in self.player.iter().chain(self.pane_player.iter().map(|(_, view)| view)) {
+            view.update(cx, |view, _| view.set_palette(palette));
+        }
+        if let Some((view, _)) = &self.slideshow {
             view.update(cx, |view, _| view.set_palette(palette));
         }
         if std::mem::take(&mut self.focus_player) {
@@ -4083,6 +4547,8 @@ impl Render for Browser {
             .on_action(cx.listener(Self::go_to))
             .on_action(cx.listener(Self::filter))
             .on_action(cx.listener(Self::toggle_help))
+            .on_action(cx.listener(Self::toggle_tasks))
+            .on_action(cx.listener(Self::import_phone))
             .on_action(cx.listener(Self::toggle_mark))
             .on_action(cx.listener(Self::mark_down))
             .on_action(cx.listener(Self::mark_up))
@@ -4096,9 +4562,13 @@ impl Render for Browser {
             .on_action(cx.listener(Self::show_properties))
             .on_action(cx.listener(Self::toggle_usage))
             .on_action(cx.listener(Self::toggle_preview))
-            .on_action(cx.listener(Self::play_in_pane));
+            .on_action(cx.listener(Self::play_in_pane))
+            .on_action(cx.listener(Self::start_slideshow));
         if let Some(view) = &self.player {
             // The player has the whole window until it is closed.
+            return root.child(view.clone());
+        }
+        if let Some((view, _)) = &self.slideshow {
             return root.child(view.clone());
         }
         if self.tabs.len() > 1 {
@@ -4121,7 +4591,7 @@ impl Render for Browser {
                     }),
             )
             .child(self.render_prompt(cx))
-            .child(self.render_status());
+            .child(self.render_status(cx));
         if let Some(menu) = menu {
             root = root.child(self.menu_layer(menu, cx));
         }
@@ -4316,6 +4786,30 @@ impl Browser {
                 .child(crumb.label),
             );
         }
+        let photos = (0..self.listing.len())
+            .filter_map(|ix| self.listing.info(ix))
+            .any(|info| info.kind != Kind::Dir && slideshow::is_photo(info.path));
+        if photos {
+            row = row.child(div().flex_1()).child(
+                div()
+                    .id("slideshow")
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_size(px(12.))
+                    .text_color(rgb(c.accent))
+                    .hover(|style| style.bg(rgb(c.elevated)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                            this.start_slideshow(&StartSlideshow, window, cx);
+                        }),
+                    )
+                    .child("▶ Slideshow"),
+            );
+        }
         row
     }
 
@@ -4359,6 +4853,28 @@ impl Browser {
             _ => "MEGA".to_string(),
         };
         list = list.child(self.place_row("mega", mega_label, cloud::root(), mega_space, cx));
+        if !self.phones.is_empty() {
+            list = list.child(section_label("Phone", c.dim));
+            for (index, phone) in self.phones.iter().enumerate() {
+                let (open, import) = (phone.clone(), phone.clone());
+                let import_label = if self.phone_importing() { "Importing to MEGA…" } else { "Import to MEGA" };
+                list = list
+                    .child(phone_row(("phone", index), phone.name.clone(), c.text, c).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event: &MouseDownEvent, window, cx| {
+                            this.open_phone(open.clone(), window, cx);
+                        }),
+                    ))
+                    .child(phone_row(("phone-import", index), import_label.into(), c.accent, c).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event: &MouseDownEvent, window, cx| {
+                            if this.prompt.is_none() {
+                                this.import_from(import.clone(), window, cx);
+                            }
+                        }),
+                    ));
+            }
+        }
         if !self.media.is_empty() {
             list = list.child(section_label("Media", c.dim));
             for (index, place) in self.media.iter().enumerate() {
@@ -4496,6 +5012,8 @@ impl Browser {
             .id(match which {
                 Divider::Sidebar => "divider-sidebar",
                 Divider::Preview => "divider-preview",
+                Divider::SizeColumn => "divider-size",
+                Divider::ModifiedColumn => "divider-modified",
             })
             .flex_shrink_0()
             .w(px(5.))
@@ -4519,6 +5037,8 @@ impl Browser {
                         match which {
                             Divider::Sidebar => this.sidebar_w = px(SIDEBAR_W),
                             Divider::Preview => this.preview_w = None,
+                            Divider::SizeColumn => this.size_col_w = px(SIZE_COL_W),
+                            Divider::ModifiedColumn => this.modified_col_w = px(MODIFIED_COL_W),
                         }
                         this.divider_drag = None;
                         this.save_layout();
@@ -4564,6 +5084,16 @@ impl Browser {
                                 (viewport_w - this.sidebar_w - px(LIST_MIN)).max(px(PREVIEW_MIN));
                             this.preview_w = Some((viewport_w - x).clamp(px(PREVIEW_MIN), most));
                         }
+                        // The edge follows the mouse: moving left widens.
+                        Divider::SizeColumn | Divider::ModifiedColumn => {
+                            let (from_x, from_w) = this.column_drag_from;
+                            let width = (from_w - (x - from_x)).clamp(px(COL_MIN), px(COL_MAX));
+                            if which == Divider::SizeColumn {
+                                this.size_col_w = width;
+                            } else {
+                                this.modified_col_w = width;
+                            }
+                        }
                     }
                     cx.notify();
                 }),
@@ -4592,6 +5122,8 @@ impl Browser {
             match key.trim() {
                 "sidebar" => self.sidebar_w = px(value.clamp(SIDEBAR_MIN, SIDEBAR_MAX)),
                 "preview" => self.preview_w = Some(px(value.max(PREVIEW_MIN))),
+                "size_column" => self.size_col_w = px(value.clamp(COL_MIN, COL_MAX)),
+                "modified_column" => self.modified_col_w = px(value.clamp(COL_MIN, COL_MAX)),
                 _ => {}
             }
         }
@@ -4599,6 +5131,11 @@ impl Browser {
 
     fn save_layout(&mut self) {
         let mut text = format!("sidebar={}\n", f32::from(self.sidebar_w).round());
+        text.push_str(&format!(
+            "size_column={}\nmodified_column={}\n",
+            f32::from(self.size_col_w).round(),
+            f32::from(self.modified_col_w).round()
+        ));
         if let Some(width) = self.preview_w {
             text.push_str(&format!("preview={}\n", f32::from(width).round()));
         }
@@ -4645,7 +5182,7 @@ impl Browser {
                     if lines.len() == 1 { "line" } else { "lines" }
                 ));
             }
-            Some(Preview::Image) => facts.push(
+            Some(Preview::Image | Preview::Photo(_)) => facts.push(
                 state
                     .path
                     .extension()
@@ -4771,9 +5308,22 @@ impl Browser {
                     }
                     body.child(text)
                 }
-                Some(Preview::Image) => body.child(
-                    div().size_full().p(px(12.)).child(
-                        gpui::img(state.local.clone().unwrap_or_else(|| state.path.clone()))
+                Some(image @ (Preview::Image | Preview::Photo(_))) => body.child(
+                    // Its own cache per picture, freed when the next one shows.
+                    // GPUI's shared one keeps every picture: 48 MB for a photo.
+                    div()
+                        .size_full()
+                        .p(px(12.))
+                        .image_cache(gpui::retain_all(gpui::SharedString::from(format!(
+                            "picture-{}-{:?}",
+                            state.path.display(),
+                            state.modified
+                        ))))
+                        .child(
+                        gpui::img(match image {
+                            Preview::Photo(jpeg) => jpeg.clone(),
+                            _ => state.local.clone().unwrap_or_else(|| state.path.clone()),
+                        })
                             .size_full()
                             .object_fit(gpui::ObjectFit::ScaleDown),
                     ),
@@ -4858,6 +5408,8 @@ impl Browser {
             .child(self.render_header(cx))
             .child(if self.help {
                 self.render_help(cx)
+            } else if self.tasks_on {
+                self.render_tasks(cx)
             } else {
                 self.render_rows(cx)
             })
@@ -4879,8 +5431,72 @@ impl Browser {
             .child(div().w(px(18.)).flex_shrink_0())
             .child(div().w(px(14.)).flex_shrink_0())
             .child(self.header_cell("Name", SortKey::Name, true, cx))
+            .child(self.column_edge(Divider::SizeColumn, cx))
             .child(self.header_cell("Size", SortKey::Size, false, cx))
+            .child(self.column_edge(Divider::ModifiedColumn, cx))
             .child(self.header_cell("Modified", SortKey::Modified, false, cx))
+    }
+
+    /// A grip between two column titles. It takes no room (the negative
+    /// margin cancels the extra gap), so the titles stay above their rows.
+    /// Drag to resize the column to its right; double-click resets it.
+    fn column_edge(&self, which: Divider, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.palette;
+        let active = self.divider_drag == Some(which);
+        let group = match which {
+            Divider::SizeColumn => "edge-size",
+            _ => "edge-modified",
+        };
+        div()
+            .relative()
+            .w(px(0.))
+            .mx(px(-4.))
+            .h(px(ROW_H))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id(group)
+                    .group(group)
+                    .absolute()
+                    .top_0()
+                    .left(px(-5.))
+                    .w(px(10.))
+                    .h(px(ROW_H))
+                    .flex()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .child(
+                        div()
+                            .w(px(if active { 2. } else { 1. }))
+                            .h(px(ROW_H - 12.))
+                            .mt(px(6.))
+                            .bg(rgb(if active { c.accent } else { c.line }))
+                            .group_hover(group, |style| style.w(px(2.)).bg(rgb(c.accent))),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            let width = if which == Divider::SizeColumn {
+                                this.size_col_w
+                            } else {
+                                this.modified_col_w
+                            };
+                            if event.click_count >= 2 {
+                                match which {
+                                    Divider::SizeColumn => this.size_col_w = px(SIZE_COL_W),
+                                    _ => this.modified_col_w = px(MODIFIED_COL_W),
+                                }
+                                this.divider_drag = None;
+                                this.save_layout();
+                            } else {
+                                this.column_drag_from = (event.position.x, width);
+                                this.divider_drag = Some(which);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            )
     }
 
     fn header_cell(
@@ -4905,12 +5521,13 @@ impl Browser {
                 }),
             )
             .child(label);
+        cell = cell.overflow_hidden().whitespace_nowrap();
         if grow {
             cell = cell.flex_1().min_w(px(0.));
         } else if key == SortKey::Size {
-            cell = cell.w(px(84.)).flex_shrink_0().flex().justify_end();
+            cell = cell.w(self.size_col_w).flex_shrink_0().flex().justify_end();
         } else {
-            cell = cell.w(px(148.)).flex_shrink_0();
+            cell = cell.w(self.modified_col_w).flex_shrink_0();
         }
         cell
     }
@@ -4962,6 +5579,7 @@ impl Browser {
                         count,
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                             let mut items = Vec::new();
+                            let (size_col_w, modified_col_w) = (this.size_col_w, this.modified_col_w);
                             for ix in range {
                                 let Some(info) = this.listing.info(ix) else {
                                     continue;
@@ -5118,17 +5736,22 @@ impl Browser {
                                     )
                                     .child(
                                         div()
-                                            .w(px(84.))
+                                            .w(size_col_w)
                                             .flex_shrink_0()
                                             .flex()
                                             .justify_end()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .text_color(rgb(size_color))
                                             .child(size_text),
                                     )
                                     .child(
                                         div()
-                                            .w(px(148.))
+                                            .w(modified_col_w)
                                             .flex_shrink_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
                                             .text_color(rgb(c.muted))
                                             .child(time_text),
                                     ),
@@ -5186,6 +5809,155 @@ impl Browser {
                 .pt(px(10.))
                 .text_color(rgb(c.dim))
                 .child("j  k  PgUp  PgDn or the wheel scroll this page.  ?  or Esc closes it."),
+        );
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .child(list)
+            .child(self.scrollbar(self.help_scroll.clone(), ScrollBarId::Help, cx))
+    }
+
+    /// The progress shown for a task: its own, or the running transfer.
+    fn task_progress(&self, task: &Task) -> Option<Arc<cloud::Progress>> {
+        task.follows_transfer().then(|| self.active_progress()).flatten()
+    }
+
+    /// The Tasks page: what BeeFile is doing, here and in its MCP server,
+    /// with a Stop for what can be stopped and what ended lately.
+    fn render_tasks(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let c = self.palette;
+        let local = tasks::list();
+        let running = self.running_tasks();
+        let finished = local.iter().filter(|task| !task.is_running()).count();
+        let mut list = div()
+            .id("tasks")
+            .size_full()
+            .px(px(20.))
+            .py(px(12.))
+            .overflow_y_scroll()
+            .track_scroll(&self.help_scroll)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .pb(px(8.))
+                    .child(div().text_color(rgb(c.accent)).child(match running {
+                        0 => "Tasks — nothing running".to_string(),
+                        1 => "Tasks — 1 running".to_string(),
+                        n => format!("Tasks — {n} running"),
+                    }))
+                    .when(finished > 0, |row| {
+                        row.child(
+                            task_button("tasks-clear", "Clear finished", c.muted, c).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_this, _event: &MouseDownEvent, _window, cx| {
+                                    tasks::clear_finished();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    }),
+            );
+        // MEGA's connection is work too, though no task of its own.
+        let mega_step = match self.mega.status() {
+            cloud::Status::Connecting => Some("Connecting to MEGA"),
+            cloud::Status::Loading => Some("Reading the MEGA file tree"),
+            _ => None,
+        };
+        if let Some(step) = mega_step {
+            list = list.child(task_card(c, step.to_string(), String::new(), "running".into(), c.accent, None, None));
+        }
+        for task in &local {
+            let (state, color, detail) = match task.end() {
+                None if task.is_stopping() => ("stopping".to_string(), c.danger, task.detail()),
+                None => {
+                    let progress = self.task_progress(task);
+                    let mut detail = progress.as_ref().map(|p| p.text()).unwrap_or_default();
+                    let own = task.detail();
+                    if !own.is_empty() {
+                        detail = if detail.is_empty() { own } else { format!("{detail}  ·  {own}") };
+                    }
+                    (format!("running {}", tasks::format_elapsed(task.elapsed())), c.accent, detail)
+                }
+                Some((tasks::End::Done(message), _)) => {
+                    (format!("done in {}", tasks::format_elapsed(task.elapsed())), c.ok, message)
+                }
+                Some((tasks::End::Failed(err), _)) => ("failed".to_string(), c.danger, err),
+                Some((tasks::End::Cancelled, _)) => {
+                    ("stopped".to_string(), c.muted, "Stopped. What was done before stays.".to_string())
+                }
+            };
+            let fraction = task
+                .is_running()
+                .then(|| self.task_progress(task).and_then(|p| p.fraction()))
+                .flatten();
+            let stop = task.can_stop().then(|| {
+                let target = Arc::clone(task);
+                task_button(("task-stop", task.id as usize), "Stop", c.danger, c).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
+                        target.stop();
+                        if this.busy_task.as_ref().is_some_and(|busy| Arc::ptr_eq(busy, &target)) {
+                            this.can_cancel = false;
+                            this.note = Some("Cancelling…".into());
+                            this.error = None;
+                        }
+                        this.sync_usage_task();
+                        cx.notify();
+                    }),
+                )
+            });
+            list = list.child(task_card(c, task.title.clone(), detail, state, color, fraction, stop));
+        }
+        let now = tasks::unix_now();
+        for (ix, job) in self.remote_tasks.iter().enumerate() {
+            let took = job.ended.unwrap_or(now).saturating_sub(job.started);
+            let took = tasks::format_elapsed(Duration::from_secs(took));
+            let (state, color) = match job.state.as_str() {
+                "running" => (format!("running {took}"), c.accent),
+                "cancelling" => ("stopping".to_string(), c.danger),
+                "done" => (format!("done in {took}"), c.ok),
+                "failed" => ("failed".to_string(), c.danger),
+                other => (other.to_string(), c.muted),
+            };
+            let stop = (job.state == "running").then(|| {
+                let (pid, id) = (job.pid, job.id.clone());
+                task_button(("remote-stop", ix), "Stop", c.danger, c).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
+                        match tasks::request_remote_cancel(pid, &id) {
+                            Ok(()) => {
+                                this.note = Some(if id == phone::JOB {
+                                    "Stopping the import. What is uploaded stays".into()
+                                } else {
+                                    "Asked the MCP job to stop. The file in progress finishes first.".into()
+                                });
+                                this.error = None;
+                            }
+                            Err(err) => this.error = Some(err),
+                        }
+                        cx.notify();
+                    }),
+                )
+            });
+            let fraction = job.is_running().then_some(job.fraction).flatten();
+            list = list.child(task_card(c, job.title.clone(), job.detail.clone(), state, color, fraction, stop));
+        }
+        if local.is_empty() && self.remote_tasks.is_empty() && mega_step.is_none() {
+            list = list.child(
+                div()
+                    .py(px(12.))
+                    .text_color(rgb(c.muted))
+                    .child("BeeFile is not doing anything in the background. Copies, moves, uploads, downloads, encryption and folder sizing show up here, and jobs an AI agent started through BeeFile's MCP server."),
+            );
+        }
+        list = list.child(
+            div()
+                .pt(px(10.))
+                .text_color(rgb(c.dim))
+                .child("One copy, move or transfer runs at a time.  Shift-T or Esc closes this page."),
         );
         div()
             .relative()
@@ -5253,7 +6025,7 @@ impl Browser {
         }
     }
 
-    fn render_status(&self) -> impl IntoElement {
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let visible = self
             .listing
             .rows
@@ -5344,6 +6116,7 @@ impl Browser {
         };
         let c = self.palette;
         let theme_label = self.theme_label.clone();
+        let running = self.running_tasks();
         let bar = if self.busy {
             self.active_progress().and_then(|progress| progress.fraction())
         } else {
@@ -5387,6 +6160,28 @@ impl Browser {
                     .gap(px(12.))
                     .flex_shrink_0()
                     .when_some(bar, |row, fraction| row.child(progress_bar(fraction, c)))
+                    .child(
+                        div()
+                            .id("tasks-badge")
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .text_color(rgb(if running > 0 { c.accent } else { c.dim }))
+                            .when(self.tasks_on, |badge| badge.bg(rgb(c.line)))
+                            .hover(|badge| badge.bg(rgb(c.line)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
+                                    this.open_tasks(!this.tasks_on, cx);
+                                }),
+                            )
+                            .child(match running {
+                                0 => "no tasks".to_string(),
+                                1 => "1 task".to_string(),
+                                n => format!("{n} tasks"),
+                            }),
+                    )
                     .child(
                         div()
                             .text_color(rgb(if self.note.as_deref() == Some("Reading…") {
@@ -5921,6 +6716,72 @@ impl Render for DragGhost {
     }
 }
 
+/// A small text button on the Tasks page.
+fn task_button(id: impl Into<gpui::ElementId>, label: &'static str, color: u32, c: Palette) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(px(8.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(c.line))
+        .text_size(px(12.))
+        .text_color(rgb(color))
+        .cursor_pointer()
+        .hover(|button| button.bg(rgb(c.line)))
+        .child(label)
+}
+
+/// One task on the Tasks page: title and state, what it is at, its bar.
+fn task_card(
+    c: Palette,
+    title: String,
+    detail: String,
+    state: String,
+    state_color: u32,
+    fraction: Option<f32>,
+    stop: Option<gpui::Stateful<gpui::Div>>,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .my(px(4.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .bg(rgb(c.panel))
+        .border_1()
+        .border_color(rgb(c.line))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(rgb(c.text))
+                        .child(title),
+                )
+                .child(div().flex_shrink_0().whitespace_nowrap().text_size(px(12.)).text_color(rgb(state_color)).child(state))
+                .when_some(stop, |row, stop| row.child(stop)),
+        )
+        .when(!detail.is_empty(), |card| {
+            card.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(c.muted))
+                    .overflow_hidden()
+                    .child(detail),
+            )
+        })
+        .when_some(fraction, |card, fraction| card.child(progress_bar(fraction, c)))
+}
+
 /// The status bar's bar for a running transfer, with its percentage.
 fn progress_bar(fraction: f32, c: Palette) -> gpui::Div {
     const WIDTH: f32 = 160.;
@@ -6129,6 +6990,22 @@ fn mega_preview(mega: &Mega, path: &Path, show_hidden: bool) -> (Preview, Option
     (preview::load(&local, show_hidden), Some(local))
 }
 
+fn phone_row(id: impl Into<gpui::ElementId>, label: String, color: u32, c: Palette) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .mx(px(8.))
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .text_color(rgb(color))
+        .hover(move |style| style.bg(rgb(c.elevated)))
+        .child(label)
+}
+
 fn section_label(text: &'static str, dim: u32) -> gpui::Div {
     div()
         .px(px(16.))
@@ -6163,6 +7040,12 @@ fn kind_dot(kind: Kind, parent: bool, colors: Palette) -> gpui::Div {
 
 fn prompt_message(prompt: &PromptState) -> String {
     match &prompt.kind {
+        PromptKind::Quit { what, can_stop: true } => format!(
+            "{what} is still running. Stop it and quit? What is done stays.   y quit   n keep working"
+        ),
+        PromptKind::Quit { what, can_stop: false } => format!(
+            "{what} is still running. Quit when it is done?   y quit after   n keep working"
+        ),
         PromptKind::Trash { paths } if paths.iter().any(|path| cloud::is_remote(path)) => {
             format!(
                 "{} to MEGA's Rubbish Bin?   y confirm   n cancel",
@@ -6231,6 +7114,16 @@ fn prompt_message(prompt: &PromptState) -> String {
                 "{}|   of {}",
                 "•".repeat(prompt.text.chars().count()),
                 path.file_name().unwrap_or_default().to_string_lossy()
+            )
+        }
+        PromptKind::PhoneImport { phone, found } => {
+            let (head, tail) = prompt.text.split_at(prompt.cursor.min(prompt.text.len()));
+            format!(
+                "{head}|{tail}   {} new of {} on the {}, {}   enter start   esc cancel",
+                found.new,
+                found.total,
+                phone.name,
+                format::format_size(found.bytes)
             )
         }
         PromptKind::MegaEmail if prompt.text.is_empty() => {

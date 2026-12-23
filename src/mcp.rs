@@ -47,6 +47,17 @@ loop after errors.";
 
 pub fn serve() {
     let mut server = Server::default();
+    // The window's Tasks page shows these jobs, and can stop them.
+    let shown = Arc::clone(&server.jobs);
+    let alive = Arc::new(AtomicBool::new(true));
+    let ticking = Arc::clone(&alive);
+    let publisher = std::thread::spawn(move || {
+        while ticking.load(Ordering::Relaxed) {
+            let jobs: Vec<Arc<Job>> = shown.lock().unwrap().values().cloned().collect();
+            publish_jobs(&jobs);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -68,6 +79,76 @@ pub fn serve() {
     }
     // The client went away. Running jobs stop with the process; plan_run
     // continues where it stopped when run again.
+    alive.store(false, Ordering::Relaxed);
+    let _ = publisher.join();
+    crate::tasks::unpublish();
+}
+
+/// What the window's Tasks page calls a job.
+fn job_title(kind: &str) -> &'static str {
+    match kind {
+        "scan_media" => "Scanning photos and videos (MCP)",
+        "plan_run" => "Importing to MEGA (MCP)",
+        crate::phone::JOB => "Importing iPhone photos to MEGA",
+        "mega_upload" => "Uploading to MEGA (MCP)",
+        _ => "Job (MCP)",
+    }
+}
+
+/// Share the jobs with the window, and take the stops it asked for.
+/// Jobs that ended more than 15 minutes ago are left out.
+fn publish_jobs(jobs: &[Arc<Job>]) {
+    let running: Vec<String> = jobs
+        .iter()
+        .filter(|job| matches!(*job.state.lock().unwrap(), JobState::Running(_)))
+        .map(|job| job.id.clone())
+        .collect();
+    for id in crate::tasks::take_cancels(&running) {
+        if let Some(job) = jobs.iter().find(|job| job.id == id) {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+    let mut out = Vec::new();
+    for job in jobs {
+        let state = job.state.lock().unwrap().clone();
+        let ended = *job.ended.lock().unwrap();
+        if ended.is_some_and(|at| at.elapsed() > Duration::from_secs(15 * 60)) {
+            continue;
+        }
+        let progress = job.progress.lock().unwrap().clone();
+        let (state, mut detail) = match state {
+            JobState::Running(now) if job.cancel.load(Ordering::Relaxed) => ("cancelling", now),
+            JobState::Running(now) => ("running", now),
+            JobState::Done(_) => ("done", String::from("Done")),
+            JobState::Failed(err) => ("failed", err),
+        };
+        let mut fraction = None;
+        if state == "running" || state == "cancelling" {
+            if let Some(progress) = &progress {
+                let text = progress.text();
+                detail = if detail.is_empty() { text } else { format!("{text}  ·  {detail}") };
+                fraction = progress.fraction();
+            } else {
+                let done = job.counter.done.load(Ordering::Relaxed);
+                let total = job.counter.total.load(Ordering::Relaxed);
+                if total > 0 {
+                    detail = format!("{done} of {total} files");
+                    fraction = Some((done as f64 / total as f64).clamp(0.0, 1.0) as f32);
+                }
+            }
+        }
+        out.push(crate::tasks::Remote {
+            pid: 0,
+            id: job.id.clone(),
+            title: job_title(job.kind).to_string(),
+            detail,
+            state: state.to_string(),
+            fraction,
+            started: crate::tasks::unix_at(job.started),
+            ended: ended.map(crate::tasks::unix_at),
+        });
+    }
+    crate::tasks::publish(&out);
 }
 
 #[derive(Default)]
@@ -76,14 +157,16 @@ struct Server {
     jobs: Arc<Mutex<HashMap<String, Arc<Job>>>>,
 }
 
-struct Job {
+pub struct Job {
     id: String,
     kind: &'static str,
     started: Instant,
-    cancel: Arc<AtomicBool>,
-    counter: Arc<media::Counter>,
+    pub cancel: Arc<AtomicBool>,
+    pub counter: Arc<media::Counter>,
     progress: Mutex<Option<Arc<Progress>>>,
     state: Mutex<JobState>,
+    /// When it stopped running.
+    ended: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone)]
@@ -91,6 +174,13 @@ enum JobState {
     Running(String),
     Done(Value),
     Failed(String),
+}
+
+impl Job {
+    /// What it is doing now, for whoever watches.
+    pub fn say(&self, now: impl Into<String>) {
+        *self.state.lock().unwrap() = JobState::Running(now.into());
+    }
 }
 
 impl Server {
@@ -273,7 +363,7 @@ impl Server {
             return Err(format!("{id} is already running"));
         }
         let mega = self.mega()?;
-        self.spawn(format!("run-{id}"), "plan_run", move |job| run_plan(plan, &mega, job))
+        self.spawn(format!("run-{id}"), "plan_run", move |job| run_plan(plan, &mega, job, &mut |_| None))
     }
 
     fn preview_image(&mut self, args: &Value) -> Value {
@@ -409,6 +499,7 @@ impl Server {
             counter: Arc::new(media::Counter::default()),
             progress: Mutex::new(None),
             state: Mutex::new(JobState::Running(String::new())),
+            ended: Mutex::new(None),
         });
         self.jobs.lock().unwrap().insert(id.clone(), Arc::clone(&job));
         std::thread::spawn(move || {
@@ -417,6 +508,7 @@ impl Server {
                 Ok(value) => JobState::Done(value),
                 Err(err) => JobState::Failed(err),
             };
+            *job.ended.lock().unwrap() = Some(Instant::now());
         });
         Ok(json!({ "job_id": id, "started": kind, "next": "Follow it with job_status." }))
     }
@@ -465,7 +557,13 @@ fn job_json(job: &Job) -> Value {
 
 /// Upload what a plan says. Safe to run again: done and existing entries
 /// are skipped, failed ones are tried again. The plan file records it all.
-fn run_plan(mut plan: Plan, mega: &Mega, job: &Job) -> Result<Value, String> {
+/// `after` sees each entry once it was tried, and can end the run with a reason.
+pub fn run_plan(
+    mut plan: Plan,
+    mega: &Mega,
+    job: &Job,
+    after: &mut dyn FnMut(&media::PlanEntry) -> Option<String>,
+) -> Result<Value, String> {
     let exiv2 = media::have_exiv2();
     let staging = media::staging_dir(&plan.id);
     let todo: Vec<usize> = plan
@@ -517,6 +615,10 @@ fn run_plan(mut plan: Plan, mega: &Mega, job: &Job) -> Result<Value, String> {
                 existed += 1;
                 in_a_row = 0;
             }
+            // Stopped part way through this file: not its fault.
+            Err(_) if job.cancel.load(Ordering::Relaxed) => {
+                stopped = Some("cancelled".to_string());
+            }
             Err(err) => {
                 target.status = Status::Failed;
                 target.error = Some(err.clone());
@@ -527,6 +629,9 @@ fn run_plan(mut plan: Plan, mega: &Mega, job: &Job) -> Result<Value, String> {
                     stopped = Some(format!("5 failures in a row, last: {err}"));
                 }
             }
+        }
+        if let Some(reason) = after(&plan.entries[index]) {
+            stopped = Some(reason);
         }
         if n % 10 == 9 || stopped.is_some() {
             media::save(&media::plan_path(&plan.id), &plan)?;
@@ -563,31 +668,55 @@ pub fn run_plan_cli(id: &str) -> Result<(), String> {
     let plan: Plan = media::load(&media::plan_path(id))?;
     let (mega, _rx) = Mega::new();
     mega.connect_and_wait(Duration::from_secs(120))?;
+    let result = run_job(id, "plan_run", false, |job| run_plan(plan, &mega, job, &mut |_| None))?;
+    println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+    Ok(())
+}
+
+/// Run one job as this process's only work: shown on the window's Tasks
+/// page, which can stop it, and with progress on stderr. `stop_at_once`: a
+/// stop also cuts off the file being uploaded.
+pub fn run_job<T>(
+    id: &str,
+    kind: &'static str,
+    stop_at_once: bool,
+    work: impl FnOnce(&Job) -> Result<T, String>,
+) -> Result<T, String> {
     let job = Job {
         id: id.to_string(),
-        kind: "plan_run",
+        kind,
         started: Instant::now(),
         cancel: Arc::new(AtomicBool::new(false)),
         counter: Arc::new(media::Counter::default()),
         progress: Mutex::new(None),
         state: Mutex::new(JobState::Running(String::new())),
+        ended: Mutex::new(None),
     };
     let job = Arc::new(job);
     let ticker = Arc::clone(&job);
-    let watch = std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(2));
-        let state = ticker.state.lock().unwrap().clone();
-        let JobState::Running(now) = state else { break };
-        if let Some(progress) = ticker.progress.lock().unwrap().as_ref() {
-            eprintln!("{}  {now}", progress.text());
+    let watch = std::thread::spawn(move || {
+        let mut tick = 0u32;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            publish_jobs(std::slice::from_ref(&ticker));
+            if stop_at_once && ticker.cancel.load(Ordering::Relaxed) {
+                crate::fsops::request_cancel();
+            }
+            let state = ticker.state.lock().unwrap().clone();
+            let JobState::Running(now) = state else { break };
+            tick += 1;
+            if tick % 2 == 0 {
+                if let Some(progress) = ticker.progress.lock().unwrap().as_ref() {
+                    eprintln!("{}  {now}", progress.text());
+                }
+            }
         }
     });
-    let result = run_plan(plan, &mega, &job);
+    let result = work(&job);
     *job.state.lock().unwrap() = JobState::Done(Value::Null);
     let _ = watch.join();
-    let result = result?;
-    println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
-    Ok(())
+    crate::tasks::unpublish();
+    result
 }
 
 // ---------------------------------------------------------------------------

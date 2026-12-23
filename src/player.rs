@@ -709,12 +709,12 @@ extern "C" fn stream_cancel(cookie: *mut c_void) {
 pub struct Awake(std::process::Child);
 
 impl Awake {
-    pub fn hold() -> Option<Self> {
+    pub fn hold(why: &str) -> Option<Self> {
         std::process::Command::new("systemd-inhibit")
             .args([
                 "--what=idle",
                 "--who=BeeFile",
-                "--why=Playing a movie",
+                &format!("--why={why}"),
                 "--mode=block",
                 "sleep",
                 "infinity",
